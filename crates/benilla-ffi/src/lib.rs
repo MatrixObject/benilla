@@ -635,15 +635,12 @@ fn build_tile_flat_mesh(tile: &benilla_formats::TileMesh) -> Option<TileFlat> {
             break;
         }
         let vtx0 = out.verts.len() as u32;
-        // MCSH bytes are the occlusion itself: `benilla-formats terrain.rs:409` turns a set bit
-        // into 255 (shadowed), and the reference shader inverts it at `terrain.wgsl:218`
-        // (`shadow_lit = 1.0 - mcsh`) before compositing. We do that inversion here, once,
-        // because the UE host reads A-channel / Vertex R directly as lit (255 = lit, 0 = shadowed).
-        // Evidence: Azeroth_31_49 has 72.25% raw 255 — that is open ground, not shadow.
-        let shadow_lit: Option<Vec<u8>> = c
-            .shadow
-            .as_ref()
-            .map(|v| v.iter().map(|&b| 255 - b).collect());
+        // MCSH bytes are the occlusion itself and stay that way in both feeds: a set bit
+        // is shadowed (benilla-re `systems/terrain/doodads.md`: "A set bit means shadowed";
+        // `chunk.md`:187 the shader-path texel is 0xf for a clear bit, 0 for a set one).
+        // The host samples the chunk's AlphaMap.a as an occlusion and composes
+        // `1 - BakeShade * shade` from it, so inverting here would paint open ground dark.
+        let mcsh: Option<&[u8]> = c.shadow.as_deref();
         // MCSH reads the same grid `ChunkMesh::mcsh_shadowed_at` walks: row from
         // the north-west corner toward +x (south), column toward +y (east).
         let nw = c.positions.first().copied().unwrap_or([0.0, 0.0, 0.0]);
@@ -675,7 +672,7 @@ fn build_tile_flat_mesh(tile: &benilla_formats::TileMesh) -> Option<TileFlat> {
             // MCSH is 64×64 per 33.3 yd chunk (~0.52 yd a texel); a point
             // sample quantises the boundary to half-yard blocks, so bilinear
             // over the four surrounding texels keeps the edge continuous.
-            let (shade, valid) = match shadow_lit.as_ref() {
+            let (shade, valid) = match mcsh {
                 Some(sh) => {
                     // *16 scales the chunk-local offset (0..CHUNK_SIZE) to the
                     // 0..1 tile fraction the MCSH grid is indexed by.
@@ -724,7 +721,7 @@ fn build_tile_flat_mesh(tile: &benilla_formats::TileMesh) -> Option<TileFlat> {
             tex: c.base_texture.clone().unwrap_or_default(),
             layers: c.layer_textures.clone(),
             alpha: c.alpha_map.clone(),
-            shadow: shadow_lit,
+            shadow: c.shadow.clone(),
         });
     }
     // ADT liquid (MCLQ): own buffer, same tile-local + WoW->UE mirror as the
