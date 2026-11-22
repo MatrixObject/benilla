@@ -6789,12 +6789,18 @@ pub extern "C" fn bn_net_unit_by_guid(guid: u64, out: *mut BnNetUnit) -> u32 {
     1
 }
 
-/// The unit's own gait off the server's spline: a live spline plays Run when it carried
-/// `SPLINEFLAG_RUNMODE`, else Walk; a finished spline stands (AnimationData 0).
+/// The vanilla walk speed: the boundary the reference's moving-clip picker doubles.
+const VANILLA_WALK_SPEED: f32 = 2.5;
+
+/// The unit's own gait off the server's spline, by the reference's test (`0x5fd100`/`0x5fd224`):
+/// Run only above twice the walk speed, else Walk; a finished spline stands (AnimationData 0).
+/// The picker reads the speed the mover carries, not the spline's run bit:
+/// `SMSG_MONSTER_MOVE` sets `SPLINEFLAG_RUNMODE` on every patrol here while the guard travels at
+/// 2.5 yd/s, and the reference plays that as Walk.
 fn spline_gait(rec: &UnitRec) -> u32 {
     match rec.spline.as_ref() {
         Some(s) if s.running(std::time::Instant::now()) => {
-            if s.run_mode {
+            if s.speed() > 2.0 * VANILLA_WALK_SPEED {
                 5
             } else {
                 4
