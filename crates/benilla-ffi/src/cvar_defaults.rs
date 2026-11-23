@@ -425,12 +425,16 @@ fn with_realmlist_wtf(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use benilla_ui::script::UiScript;
 
-    /// A temp install: the `Data` folder the host names, with the file beside it.
+    /// A temp install: the `Data` folder the host names, with the file beside it. One folder per
+    /// call: these run on parallel threads and each writes or removes the same `realmlist.wtf`.
     fn install(address: Option<&str>) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
-            std::env::temp_dir().join(format!("benilla-ffi-realmlist-{}", std::process::id()));
+            std::env::temp_dir().join(format!("benilla-ffi-realmlist-{}-{n}", std::process::id()));
         let data = root.join("Data");
         std::fs::create_dir_all(&data).unwrap();
         match address {
