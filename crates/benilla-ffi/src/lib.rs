@@ -11068,6 +11068,98 @@ pub extern "C" fn bn_video_settings(out: *mut BnVideoSettings) -> u32 {
     u32::from(settings.valid)
 }
 
+// ---- CVars by name: the host's settings surface, so a new knob costs no new export ----
+
+/// Copy text into the caller's buffer, NUL included; the bytes used, 0 when none fit.
+fn write_cvar_text(text: &str, out: *mut c_char, cap: u32) -> u32 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let n = text.len().min((cap as usize) - 1);
+    // SAFETY: `out` has `cap` writable bytes and `n` is below it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), out as *mut u8, n);
+        *out.add(n) = 0;
+    }
+    (n + 1) as u32
+}
+
+/// A caller's CVar name; `None` on a null pointer.
+fn cvar_arg(name: *const c_char) -> Option<String> {
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: callers pass NUL-terminated strings for the call's duration.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// The registered default of `name`; `None` for a name the table lacks.
+fn registered_cvar_default(name: &str) -> Option<&'static str> {
+    cvar_defaults::DEFAULTS
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+}
+
+/// `name`'s value the way the client's own `GetCVar` would answer it: the live VM row while an
+/// interface session exists, else the `config.toml` row that session is seeded from, else the
+/// registered default. A host reading a knob at the login screen gets the disk value, not a stub.
+fn cvar_live(name: &str) -> Option<String> {
+    if let Some(value) = video_cvar(name) {
+        return Some(value);
+    }
+    if let Some((_, value)) = benilla_app::stored_cvars()
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        return Some(value);
+    }
+    registered_cvar_default(name).map(str::to_owned)
+}
+
+/// How many CVars a host may name: the rows the VM's `GetCVar` answers.
+#[no_mangle]
+pub extern "C" fn bn_cvar_count() -> u32 {
+    cvar_defaults::DEFAULTS.len() as u32
+}
+
+/// The `index`th registered CVar's name, in registration order.
+#[no_mangle]
+pub extern "C" fn bn_cvar_name(index: u32, out: *mut c_char, cap: u32) -> u32 {
+    let Some((name, _)) = cvar_defaults::DEFAULTS.get(index as usize) else {
+        return 0;
+    };
+    write_cvar_text(name, out, cap)
+}
+
+/// One CVar's value by name, case-insensitively as every client lookup is; 0 for an unknown name.
+#[no_mangle]
+pub extern "C" fn bn_cvar_get(name: *const c_char, out: *mut c_char, cap: u32) -> u32 {
+    let Some(name) = cvar_arg(name) else {
+        return 0;
+    };
+    match cvar_live(&name) {
+        Some(value) => write_cvar_text(&value, out, cap),
+        None => 0,
+    }
+}
+
+/// One CVar's registered default — what the reference boots at, for a row the player resets.
+#[no_mangle]
+pub extern "C" fn bn_cvar_default(name: *const c_char, out: *mut c_char, cap: u32) -> u32 {
+    let Some(name) = cvar_arg(name) else {
+        return 0;
+    };
+    match registered_cvar_default(&name) {
+        Some(value) => write_cvar_text(value, out, cap),
+        None => 0,
+    }
+}
+
 /// Fire a batch of host signals into the VM, in order.
 fn fire(script: &mut UiScript, signals: Vec<GlueSignal>) {
     for signal in signals {
