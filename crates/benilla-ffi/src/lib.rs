@@ -9566,7 +9566,12 @@ fn tex_lookup_level(key: &str, level: u32) -> Option<Option<(u32, u32, Vec<u8>)>
     let cache = tex_cache().lock().ok()?;
 
     match cache.get(key) {
-        Some(e) if e.status == TEX_READY => e.mips.get(level as usize).map(|m| Some(m.clone())),
+        // A READY entry knows the whole chain, so a level past its end is a
+        // known miss. Answering `None` here read as "still pending" and made the
+        // caller reread and redecode the BLP on the game thread (300-500 ms for
+        // a 128x128) on every texture whose stored chain is shorter than the
+        // host's level loop.
+        Some(e) if e.status == TEX_READY => Some(e.mips.get(level as usize).map(|m| m.clone())),
 
         Some(e) if e.status == TEX_FAILED => Some(None),
 
