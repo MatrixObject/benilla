@@ -318,17 +318,13 @@ pub(crate) fn show_messages(
         if let Some(record) = record {
             sink.sounds.push(record);
         }
-        match kind {
-            MsgKind::Chat => {
-                sink.chat
-                    .push_event(ChatEvent::text_only(ChatEventKind::System, text));
-            }
-            MsgKind::Info => script.with_input_events(input, |script| {
-                script.fire_event("UI_INFO_MESSAGE", vec![ScriptValue::Str(text)]);
+        match kind.error_event() {
+            Some(event) => script.with_input_events(input, |script| {
+                script.fire_event(event, vec![ScriptValue::Str(text)]);
             }),
-            MsgKind::Error => script.with_input_events(input, |script| {
-                script.fire_event("UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
-            }),
+            None => sink
+                .chat
+                .push_event(ChatEvent::text_only(ChatEventKind::System, text)),
         }
     }
 }

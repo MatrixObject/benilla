@@ -515,14 +515,7 @@ pub(crate) fn feed_quest_log(
     *prior_slots = Some(slots);
 
     // The player's own `GlobalStrings.lua`, for the leaderboard's three format keys.
-    let get = |key: &str| {
-        script
-            .lua()
-            .globals()
-            .get::<String>(key)
-            .ok()
-            .filter(|t| !t.is_empty())
-    };
+    let get = |key: &str| global_string(&script, key);
 
     // ── In-flight templates: only cached quests are listed ──────────────────────────────────────
     // The rebuild (`0x4de510`) skips a quest whose template is uncached, counting it in
@@ -669,39 +662,28 @@ pub(crate) fn feed_quest_log(
     }
     // Announced after the push, so a handler reads the new log. The reference announces from the
     // `SMSG_QUESTUPDATE_*` handler (`0x5e5ad0`), dropping a toast whose name is uncached; this
-    // rides the log diff, which carries every row, folded ones included. A progress toast is the
-    // leaderboard line, as the `ERR_QUEST_ADD_*_SII` keys compose the same sentence.
-    let progressed = quests_with_progressed_objectives(last, &fresh);
+    // rides the log diff, which carries every row, folded ones included.
+    let announced = quest_progress_events(&script, last, &fresh);
     script.set_quest_log(fresh.clone());
     script.fire_event("QUEST_LOG_UPDATE", vec![]);
-    if !progressed.is_empty() {
-        for quest in progressed {
-            for line in quest.changed_lines {
+    for event in announced {
+        match event {
+            QuestProgressEvent::Objective(line) => {
                 script.fire_event("UI_INFO_MESSAGE", vec![ScriptValue::Str(line)]);
             }
-            if quest.completed {
-                // Catalog row `0xf8`, or `0xf9` with no text, never the turn-in's
-                // `ERR_QUEST_COMPLETE_S`. The reference shows it only on
-                // `SMSG_QUESTUPDATE_COMPLETE` (`0x5e5d12`), its `%s` the quest's end text
-                // (`+0x129c`, `0x5e5d22`); this shows the title, on any completion flip.
-                let line = if quest.title.is_empty() {
-                    crate::ui_action::keyed_line(&script, "ERR_QUEST_UNKNOWN_COMPLETE")
-                } else {
-                    crate::ui_action::keyed_line_s(
-                        &script,
-                        "ERR_QUEST_OBJECTIVE_COMPLETE_S",
-                        &[&quest.title],
-                    )
-                };
-                crate::ui_action::show_messages(&mut script, &mut sink, "ui_quest_log", line);
+            QuestProgressEvent::Complete { key, text } => {
+                // The catalog row behind the key gives the surface and, in the reference, the sound.
+                crate::ui_action::show_messages(
+                    &mut script,
+                    &mut sink,
+                    "ui_quest_log",
+                    [crate::ui_action::Shown::keyed(key, text)],
+                );
             }
-            // The quest's 1-based log row: the reference's arg is `0x4df880`'s search of the row
-            // array `0xbb71c0`, not of the five-slot watch list `0xbb70a0`, and stock
-            // `AutoQuestWatch_Update(questIndex)` takes it (`QuestLogFrame.lua:67-69`).
-            script.fire_event(
+            QuestProgressEvent::Watch(index) => script.fire_event(
                 "QUEST_WATCH_UPDATE",
-                vec![ScriptValue::Int(i64::from(quest.index))],
-            );
+                vec![ScriptValue::Int(i64::from(index))],
+            ),
         }
     }
     *last = fresh;
@@ -777,6 +759,71 @@ fn quests_with_progressed_objectives(
             })
         })
         .collect()
+}
+
+/// One `GlobalStrings` row off the VM's own Lua; `None` when the patch chain has no such key, or
+/// holds it empty — an empty text shows nothing (`0x4967bd`/`0x4967c5`).
+fn global_string(script: &UiScript, key: &str) -> Option<String> {
+    script
+        .lua()
+        .globals()
+        .get::<String>(key)
+        .ok()
+        .filter(|t| !t.is_empty())
+}
+
+/// One event a quest-log advance announces, in the order the reference fires them. A runtime shows
+/// each on its own surface; the diff, the lines and the order are the law, and live here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestProgressEvent {
+    /// An objective's leaderboard line, as the `ERR_QUEST_ADD_*_SII` keys compose the same sentence.
+    Objective(String),
+    /// The quest's catalog completion row `key`, its text filled. A key the chain has no text for
+    /// announces nothing, so it is absent rather than empty.
+    Complete { key: &'static str, text: String },
+    /// The quest's 1-based log row, the arg of stock `AutoQuestWatch_Update(questIndex)`.
+    Watch(u32),
+}
+
+/// The announcements a log advance implies, in fire order per quest: every advanced objective
+/// line, then the completion line on the COMPLETE flip, then the watch update.
+pub fn quest_progress_events(
+    script: &UiScript,
+    old: &QuestLogState,
+    new: &QuestLogState,
+) -> Vec<QuestProgressEvent> {
+    let mut events = Vec::new();
+    for quest in quests_with_progressed_objectives(old, new) {
+        events.extend(
+            quest
+                .changed_lines
+                .into_iter()
+                .map(QuestProgressEvent::Objective),
+        );
+        if quest.completed {
+            // Catalog row `0xf8`, or `0xf9` with no text, never the turn-in's
+            // `ERR_QUEST_COMPLETE_S`. The reference shows it only on
+            // `SMSG_QUESTUPDATE_COMPLETE` (`0x5e5d12`), its `%s` the quest's end text
+            // (`+0x129c`, `0x5e5d22`); this shows the title, on any completion flip.
+            let (key, text) = if quest.title.is_empty() {
+                (
+                    "ERR_QUEST_UNKNOWN_COMPLETE",
+                    global_string(script, "ERR_QUEST_UNKNOWN_COMPLETE"),
+                )
+            } else {
+                let filled = global_string(script, "ERR_QUEST_OBJECTIVE_COMPLETE_S")
+                    .map(|t| fill(&t, &[Arg::S(&quest.title)]));
+                ("ERR_QUEST_OBJECTIVE_COMPLETE_S", filled)
+            };
+            if let Some(text) = text {
+                events.push(QuestProgressEvent::Complete { key, text });
+            }
+        }
+        // The reference's arg is `0x4df880`'s search of the row array `0xbb71c0`, not of the
+        // five-slot watch list `0xbb70a0` (`QuestLogFrame.lua:67-69`).
+        events.push(QuestProgressEvent::Watch(quest.index));
+    }
+    events
 }
 
 /// The `ZoneOrSort` header names; without client data only id 0's header has a name.

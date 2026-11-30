@@ -32,7 +32,7 @@
 use bevy::ecs::system::NonSendMut;
 use bevy::prelude::*;
 
-use benilla_formats::{AreaTableCatalog, AreaTableRow};
+use benilla_formats::{AreaTableCatalog, AreaTableRow, WmoArea};
 use benilla_ui::script::UiScript;
 
 use crate::net::{ObjectStore, SelfPlayer};
@@ -61,31 +61,34 @@ fn load_area_table(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
 
 /// The client's zone-text cache: the compare targets of `0x494780`, the minimap line's cache
 /// (`0x494970`) and the indoor dedup pair (`[0x868608]`, `[0x86860c]`). It lives per VM, so every
-/// login starts zeroed and its first resolve is a NEW_AREA.
+/// login starts zeroed and its first resolve is a NEW_AREA. `benilla-ffi`'s zone-text lane keeps
+/// one of these: the naming and election below is the law of both runtimes, not a copy.
 #[derive(Default)]
-struct ZoneCache {
+pub struct ZoneCache {
     /// `None` until the first resolve.
-    zone_id: Option<u32>,
-    zone_text: String,
-    subzone_text: String,
-    minimap_text: String,
+    pub zone_id: Option<u32>,
+    pub zone_text: String,
+    pub subzone_text: String,
+    pub minimap_text: String,
     /// `[0x868608]`.
-    indoor: bool,
+    pub indoor: bool,
     /// The previous hit group (`[0x86860c]`, keyed as the module doc's deviation says).
-    wmo_id: u32,
-    wmo_group: u32,
+    pub wmo_id: u32,
+    pub wmo_group: u32,
 }
 
 /// One resolve's compare inputs.
-struct ZoneSignal {
-    zone_id: u32,
-    zone_text: String,
-    subzone_text: String,
-    indoor: bool,
+pub struct ZoneSignal {
+    pub zone_id: u32,
+    pub zone_text: String,
+    pub subzone_text: String,
+    pub indoor: bool,
+    /// `[0x86860c]`'s second half, 0 outdoors: the caller stores it once the resolve lands.
+    pub wmo_group: u32,
 }
 
 /// The event election of `0x494780`.
-fn elect_event(cache: &ZoneCache, next: &ZoneSignal) -> Option<&'static str> {
+pub fn elect_zone_event(cache: &ZoneCache, next: &ZoneSignal) -> Option<&'static str> {
     if cache.zone_id != Some(next.zone_id) {
         return Some("ZONE_CHANGED_NEW_AREA");
     }
@@ -97,6 +100,79 @@ fn elect_event(cache: &ZoneCache, next: &ZoneSignal) -> Option<&'static str> {
         });
     }
     None
+}
+
+/// One resolve of the texts `0x67e670` writes: the outdoor pair from the leaf row — the zone is the
+/// leaf's single-hop parent `zone`, its text [`ZoneCache`]'s `real_zone_text` before any override —
+/// then the indoor arm. `rows` is the room under the body, `(MOHD.wmoID, MOGP uniqueID, the hit
+/// group's own row, the whole-WMO `-1` row)`, and `None` outdoors or where the table has no rows;
+/// `indoor` is the down-ray's claim either way, since it is what picks `ZONE_CHANGED_INDOORS`.
+///
+/// `None` is the client's dedup skip — the same nonzero room as the last indoor resolve, which
+/// abandons the updater before it compares. The caller stores `indoor` and the signal's
+/// `wmo_group` only when the resolve lands, as the client's `[0x868608]`/`[0x86860c]` writes sit
+/// past its early returns.
+pub fn zone_signal(
+    cache: &mut ZoneCache,
+    areas: &AreaTableCatalog,
+    leaf: u32,
+    zone: u32,
+    real_zone_text: &str,
+    leaf_name: &str,
+    indoor: bool,
+    rows: Option<(u32, u32, Option<WmoArea>, Option<WmoArea>)>,
+) -> Option<ZoneSignal> {
+    let mut zone_text = real_zone_text.to_string();
+    let mut subzone_text = if leaf == zone {
+        String::new()
+    } else {
+        leaf_name.to_string()
+    };
+
+    let mut wmo_group = 0u32;
+    if let Some((wmo_id, group_area_id, group, default)) = rows {
+        // The client keys `[groupRec+0x7c]`, nonzero-gated; see the module doc's deviation.
+        wmo_group = group_area_id;
+        if cache.indoor
+            && group_area_id != 0
+            && (cache.wmo_id, cache.wmo_group) == (wmo_id, wmo_group)
+        {
+            return None;
+        }
+        cache.wmo_id = wmo_id;
+        // The whole-WMO -1 row. An unnamed one with `AreaTableID` 0 takes the leaf's name, which
+        // is the terrain areaId the client's area-0 arm reads.
+        let a_name = default.as_ref().map(|d| {
+            if !d.name.is_empty() {
+                d.name.clone()
+            } else if d.area_table_id != 0 {
+                areas.name(d.area_table_id).unwrap_or_default().to_string()
+            } else {
+                leaf_name.to_string()
+            }
+        });
+        if let Some(a) = a_name.filter(|n| !n.is_empty()) {
+            if a != subzone_text {
+                zone_text = a;
+                subzone_text = String::new();
+            }
+        }
+        // The hit group's own row refills the subzone.
+        if let Some(b) = group
+            .as_ref()
+            .map(|r| r.name.as_str())
+            .filter(|n| !n.is_empty())
+        {
+            subzone_text = b.to_string();
+        }
+    }
+    Some(ZoneSignal {
+        zone_id: zone,
+        zone_text,
+        subzone_text,
+        indoor,
+        wmo_group,
+    })
 }
 
 /// Resolves the texts and PvP info, pushes the zone caches, then fires the elected zone event and,
@@ -126,61 +202,20 @@ fn feed_zone_events(
     };
     let real_zone_text = areas.0.name(zone).unwrap_or_default().to_string();
     let indoor = world.area_interior().is_some();
-
-    // The outdoor texts `0x67e670` starts from.
-    let mut zone_text = real_zone_text.clone();
-    let mut subzone_text = if leaf == zone {
-        String::new()
-    } else {
-        leaf_row.name.clone()
-    };
-
-    let mut wmo_group = 0u32;
-    if let Some((k, group, default)) = world.area_interior_rows() {
-        // The client keys `[groupRec+0x7c]`, nonzero-gated; see the module doc's deviation.
-        wmo_group = k.group_area_id;
-        if cache.indoor
-            && k.group_area_id != 0
-            && (cache.wmo_id, cache.wmo_group) == (k.wmo_id, wmo_group)
-        {
-            return;
-        }
-        cache.wmo_id = k.wmo_id;
-        // The whole-WMO -1 row. An unnamed one with `AreaTableID` 0 takes the leaf's name, which
-        // is the terrain areaId the client's area-0 arm reads.
-        let a_name = default.as_ref().map(|d| {
-            if !d.name.is_empty() {
-                d.name.clone()
-            } else if d.area_table_id != 0 {
-                areas
-                    .0
-                    .name(d.area_table_id)
-                    .unwrap_or_default()
-                    .to_string()
-            } else {
-                leaf_row.name.clone()
-            }
-        });
-        if let Some(a) = a_name.filter(|n| !n.is_empty()) {
-            if a != subzone_text {
-                zone_text = a;
-                subzone_text = String::new();
-            }
-        }
-        // The hit group's own row refills the subzone.
-        if let Some(b) = group
-            .as_ref()
-            .map(|r| r.name.as_str())
-            .filter(|n| !n.is_empty())
-        {
-            subzone_text = b.to_string();
-        }
-    }
-    let signal = ZoneSignal {
-        zone_id: zone,
-        zone_text,
-        subzone_text,
+    let rows = world
+        .area_interior_rows()
+        .map(|(k, group, default)| (k.wmo_id, k.group_area_id, group, default));
+    let Some(signal) = zone_signal(
+        cache,
+        &areas.0,
+        leaf,
+        zone,
+        &real_zone_text,
+        &leaf_row.name,
         indoor,
+        rows,
+    ) else {
+        return;
     };
     let minimap_text = if signal.subzone_text.is_empty() {
         signal.zone_text.clone()
@@ -188,7 +223,7 @@ fn feed_zone_events(
         signal.subzone_text.clone()
     };
 
-    let event = elect_event(cache, &signal);
+    let event = elect_zone_event(cache, &signal);
     let minimap_changed = cache.minimap_text != minimap_text;
     if event.is_none() && !minimap_changed {
         return;
@@ -239,7 +274,7 @@ fn feed_zone_events(
     cache.subzone_text = signal.subzone_text;
     cache.minimap_text = minimap_text;
     cache.indoor = signal.indoor;
-    cache.wmo_group = wmo_group;
+    cache.wmo_group = signal.wmo_group;
 }
 
 /// `GetZonePVPInfo`'s second value: with a type answered, the faction name is always a string,
@@ -336,6 +371,7 @@ mod tests {
             zone_text: zone.into(),
             subzone_text: sub.into(),
             indoor,
+            wmo_group: 0,
         }
     }
 
@@ -353,40 +389,143 @@ mod tests {
     fn election_matches_the_byte_law() {
         let c = ZoneCache::default();
         assert_eq!(
-            elect_event(&c, &sig(12, "Elwynn Forest", "Northshire Valley", false)),
+            elect_zone_event(&c, &sig(12, "Elwynn Forest", "Northshire Valley", false)),
             Some("ZONE_CHANGED_NEW_AREA")
         );
 
         // Zone hop: NEW_AREA alone, though the texts changed too.
         let c = cache(Some(12), "Elwynn Forest", "");
         assert_eq!(
-            elect_event(&c, &sig(40, "Westfall", "The Jansen Stead", false)),
+            elect_zone_event(&c, &sig(40, "Westfall", "The Jansen Stead", false)),
             Some("ZONE_CHANGED_NEW_AREA")
         );
 
         let c = cache(Some(12), "Elwynn Forest", "");
         assert_eq!(
-            elect_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
+            elect_zone_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
             Some("ZONE_CHANGED")
         );
 
         // Inn entry: the indoor override changed the zone text.
         let c = cache(Some(12), "Elwynn Forest", "Goldshire");
         assert_eq!(
-            elect_event(&c, &sig(12, "Lion's Pride Inn", "", true)),
+            elect_zone_event(&c, &sig(12, "Lion's Pride Inn", "", true)),
             Some("ZONE_CHANGED_INDOORS")
         );
 
         let c = cache(Some(12), "Lion's Pride Inn", "");
         assert_eq!(
-            elect_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
+            elect_zone_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
             Some("ZONE_CHANGED")
         );
 
         let c = cache(Some(12), "Elwynn Forest", "Goldshire");
         assert_eq!(
-            elect_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
+            elect_zone_event(&c, &sig(12, "Elwynn Forest", "Goldshire", false)),
             None
+        );
+    }
+
+    fn wmo_row(id: u32, area_table_id: u32, name: &str) -> WmoArea {
+        WmoArea {
+            id,
+            sound_provider: [0; 2],
+            ambience: 0,
+            zone_music: 0,
+            intro_sound: 0,
+            area_table_id,
+            name: name.to_string(),
+        }
+    }
+
+    /// `0x67e670`'s indoor arm, the store of `[0x868608]`/`[0x86860c]` included: the whole-WMO row
+    /// overrides the zone slot only when its name differs from the subzone, an unnamed one resolves
+    /// through its `AreaTableID` and then through the leaf's name, the hit group's own row refills
+    /// the subzone, and the same nonzero room twice is the client's dedup skip.
+    #[test]
+    fn the_indoor_arm_renames_the_zone_slots_and_dedups() {
+        let areas = AreaTableCatalog::from_rows(vec![(
+            351,
+            AreaTableRow {
+                name: "The Stockade".into(),
+                ..row(0, 0)
+            },
+        )]);
+        let mut c = ZoneCache::default();
+        let resolve =
+            |cache: &mut ZoneCache,
+             leaf: u32,
+             zone: u32,
+             sub: &str,
+             indoor: bool,
+             rows: Option<(u32, u32, Option<WmoArea>, Option<WmoArea>)>| {
+                zone_signal(
+                    cache,
+                    &areas,
+                    leaf,
+                    zone,
+                    "Elwynn Forest",
+                    sub,
+                    indoor,
+                    rows,
+                )
+            };
+
+        // Outdoors: the leaf's own pair, and no room key.
+        let s = resolve(&mut c, 45, 12, "Goldshire", false, None).expect("outdoors resolves");
+        assert_eq!(
+            (s.zone_text.as_str(), s.subzone_text.as_str(), s.wmo_group),
+            ("Elwynn Forest", "Goldshire", 0)
+        );
+
+        // The abbey: its `-1` row names the zone, the hit group's row the subzone.
+        let abbey = || {
+            Some((
+                59,
+                1934,
+                Some(wmo_row(1, 0, "Main Hall")),
+                Some(wmo_row(2, 0, "Northshire Abbey")),
+            ))
+        };
+        let s =
+            resolve(&mut c, 45, 12, "Northshire Valley", true, abbey()).expect("a room resolves");
+        assert_eq!(
+            (s.zone_text.as_str(), s.subzone_text.as_str(), s.wmo_group),
+            ("Northshire Abbey", "Main Hall", 1934)
+        );
+        // The updater lands: the caller stores what the next compare reads.
+        c.indoor = s.indoor;
+        c.wmo_group = s.wmo_group;
+        assert_eq!(c.wmo_id, 59);
+
+        // The same room again: the dedup abandons the resolve.
+        assert!(resolve(&mut c, 45, 12, "Northshire Valley", true, abbey()).is_none());
+        // Another group of the same building is a new room; a zero group id never dedups.
+        let other = Some((59, 1935, None, Some(wmo_row(2, 0, "Northshire Abbey"))));
+        assert!(resolve(&mut c, 45, 12, "Northshire Valley", true, other).is_some());
+        let no_key = Some((59, 0, None, Some(wmo_row(2, 0, "Northshire Abbey"))));
+        assert!(resolve(&mut c, 45, 12, "Northshire Valley", true, no_key).is_some());
+
+        // An unnamed `-1` row names through its `AreaTableID`, then through the leaf.
+        let by_area = Some((7, 9, None, Some(wmo_row(3, 351, ""))));
+        let s = resolve(&mut c, 45, 12, "Goldshire", true, by_area).expect("a row resolves");
+        assert_eq!(s.zone_text, "The Stockade");
+        let by_leaf = Some((7, 9, None, Some(wmo_row(3, 0, ""))));
+        let s = resolve(&mut c, 45, 12, "Goldshire", true, by_leaf).expect("a row resolves");
+        assert_eq!(s.zone_text, "Goldshire");
+        // A missing `-1` row overrides nothing; the group row still fills the subzone.
+        let group_only = Some((7, 9, Some(wmo_row(4, 0, "The Guard House")), None));
+        let s = resolve(&mut c, 45, 12, "Goldshire", true, group_only).expect("a row resolves");
+        assert_eq!(
+            (s.zone_text.as_str(), s.subzone_text.as_str()),
+            ("Elwynn Forest", "The Guard House")
+        );
+        // The whole-WMO name equal to the subzone is not an override.
+        let same = Some((7, 9, None, Some(wmo_row(5, 0, "Goldshire"))));
+        let s = resolve(&mut c, 45, 12, "Goldshire", true, same).expect("a row resolves");
+        assert_eq!(
+            (s.zone_text.as_str(), s.subzone_text.as_str()),
+            ("Elwynn Forest", "Goldshire")
         );
     }
 

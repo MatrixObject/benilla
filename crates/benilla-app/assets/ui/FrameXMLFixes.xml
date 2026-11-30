@@ -1,8 +1,16 @@
 <Ui>
+    <!-- Deviation: 1.12's Space is a one-shot swim breach. Keep its Jump edge for land and
+         add the held ascent half while the key is down; a custom Space binding is left alone. -->
+    <Binding name="JUMPASCEND" runOnUp="true" hidden="true">
+        if keystate == "down" then JumpOrAscendStart() else AscendStop() end
+    </Binding>
     <!--
         benilla's fixes to the stock FrameXML Lua, loaded after every stock file.
     -->
     <Script><![CDATA[
+        if GetBindingAction("SPACE") == "JUMP" then
+            SetBinding("SPACE", "JUMPASCEND")
+        end
         -- Deviation: the stock FCF_ChatTabFadeFinished (FloatingChatFrame.lua:989-992) nils
         -- oldAlpha even under a live hover, so leaving and re-entering within
         -- CHAT_FRAME_FADE_TIME (a flick to the scroll buttons, outside the hover box, does it)
@@ -47,5 +55,119 @@
             end
         end
         RegisterForSave("FRIENDNAMEPLATES_ON")
+
+        -- Deviation: stock 1.12 tints the label texture only; make unusable item names red too.
+        if MerchantFrame and MerchantFrame_UpdateMerchantInfo and MerchantFrame_UpdateBuybackInfo then
+            local merchantNameColor
+            local refUpdateMerchantInfo = MerchantFrame_UpdateMerchantInfo
+            function MerchantFrame_UpdateMerchantInfo()
+                refUpdateMerchantInfo()
+                if not merchantNameColor then
+                    merchantNameColor = { MerchantItem1Name:GetTextColor() }
+                end
+                for i = 1, MERCHANT_ITEMS_PER_PAGE do
+                    local index = ((MerchantFrame.page - 1) * MERCHANT_ITEMS_PER_PAGE) + i
+                    local nameString = getglobal("MerchantItem"..i.."Name")
+                    local name, _, _, _, numAvailable, isUsable = GetMerchantItemInfo(index)
+                    if name then
+                        if isUsable then
+                            nameString:SetTextColor(unpack(merchantNameColor))
+                        elseif numAvailable == 0 then
+                            nameString:SetTextColor(0.5, 0, 0)
+                        else
+                            nameString:SetTextColor(1, 0, 0)
+                        end
+                    end
+                end
+            end
+            local refUpdateBuybackInfo = MerchantFrame_UpdateBuybackInfo
+            function MerchantFrame_UpdateBuybackInfo()
+                refUpdateBuybackInfo()
+                for i = 1, BUYBACK_ITEMS_PER_PAGE do
+                    local nameString = getglobal("MerchantItem"..i.."Name")
+                    local name, _, _, _, _, isUsable = GetBuybackItemInfo(i)
+                    if name then
+                        if isUsable then
+                            nameString:SetTextColor(unpack(merchantNameColor))
+                        else
+                            nameString:SetTextColor(1, 0, 0)
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Deviation: 1.12 pins both shopping plates to GameTooltip's right; use 3.3.5's
+        -- dynamic side and screen-edge shift so the current equipment stays visible.
+        if MerchantFrame and GameTooltip and ShoppingTooltip1 and ShoppingTooltip2 then
+            function BenillaSeatMerchantCompare(button)
+                if MerchantFrame.selectedTab ~= 1 then
+                    ShoppingTooltip1:Hide()
+                    ShoppingTooltip2:Hide()
+                    return
+                end
+                local item1 = ShoppingTooltip1:IsShown()
+                local item2 = item1 and ShoppingTooltip2:IsShown()
+                if not item1 then
+                    ShoppingTooltip2:Hide()
+                    return
+                end
+                if not item2 then
+                    ShoppingTooltip2:Hide()
+                end
+
+                local leftPos = GameTooltip:GetLeft() or 0
+                local rightPos = GameTooltip:GetRight() or 0
+                local rightDist = GetScreenWidth() - rightPos
+                local side = (rightDist < leftPos) and "left" or "right"
+                local totalWidth = ShoppingTooltip1:GetWidth()
+                if item2 then
+                    totalWidth = totalWidth + ShoppingTooltip2:GetWidth()
+                end
+                local shift = 0
+                if side == "left" and totalWidth > leftPos then
+                    shift = totalWidth - leftPos
+                elseif side == "right" and rightPos + totalWidth > GetScreenWidth() then
+                    shift = -((rightPos + totalWidth) - GetScreenWidth())
+                end
+                if shift ~= 0 then
+                    GameTooltip:SetOwner(button, GameTooltip:GetAnchorType(), shift, 0)
+                    GameTooltip:SetMerchantItem(button:GetID())
+                end
+
+                ShoppingTooltip1:SetOwner(GameTooltip, "ANCHOR_NONE")
+                ShoppingTooltip1:ClearAllPoints()
+                if side == "left" then
+                    ShoppingTooltip1:SetPoint("TOPRIGHT", GameTooltip, "TOPLEFT", 0, -10)
+                else
+                    ShoppingTooltip1:SetPoint("TOPLEFT", GameTooltip, "TOPRIGHT", 0, -10)
+                end
+                ShoppingTooltip1:SetMerchantCompareItem(button:GetID(), 1)
+                ShoppingTooltip1:Show()
+                if item2 then
+                    ShoppingTooltip2:SetOwner(ShoppingTooltip1, "ANCHOR_NONE")
+                    ShoppingTooltip2:ClearAllPoints()
+                    if side == "left" then
+                        ShoppingTooltip2:SetPoint("TOPRIGHT", ShoppingTooltip1, "TOPLEFT", 0, 0)
+                    else
+                        ShoppingTooltip2:SetPoint("TOPLEFT", ShoppingTooltip1, "TOPRIGHT", 0, 0)
+                    end
+                    ShoppingTooltip2:SetMerchantCompareItem(button:GetID(), 2)
+                    ShoppingTooltip2:Show()
+                end
+            end
+
+            for i = 1, 12 do
+                local button = _G["MerchantItem"..i.."ItemButton"]
+                local stockOnEnter = button and button:GetScript("OnEnter")
+                if stockOnEnter then
+                    button:SetScript("OnEnter", function()
+                        local hovered = this
+                        stockOnEnter()
+                        BenillaSeatMerchantCompare(hovered)
+                    end)
+                end
+            end
+        end
     ]]></Script>
 </Ui>

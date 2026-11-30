@@ -231,6 +231,14 @@ pub(crate) fn view_is_out(driving_own_body: bool, far_sight_engaged: bool) -> bo
     driving_own_body && far_sight_engaged
 }
 
+/// `0x5145e0`'s two conjuncts, open for a host that drives its own body: the mouse hands the
+/// facing to the body only when turning is allowed *and* the body stands. A right-drag on a seated,
+/// sleeping or kneeling body orbits the camera alone and does not stand it up; when it does stand,
+/// the camera's facing is committed as a snap rather than a delta (`0x5103e0`).
+pub fn mouse_hands_off_to_body(may_turn: bool, stand_state: u8) -> bool {
+    may_turn && stand_state == 0
+}
+
 impl MoverInput {
     /// `0x5144e0`, over the terms modelled here.
     fn ready(self) -> bool {
@@ -254,7 +262,7 @@ impl MoverInput {
     /// stun predicate and a standing body (`0x51460c`). A right-drag while seated turns only the
     /// camera and does not stand you up; `stand_state` is the predicted one `0x5ed570` returns.
     pub(crate) fn mouse_may_turn_body(self, stunned: bool, stand_state: u8) -> bool {
-        self.may_turn(stunned) && stand_state == 0
+        mouse_hands_off_to_body(self.may_turn(stunned), stand_state)
     }
 
     /// The input tick's teardown leg (`0x5146d6`, ending click-to-move and `/follow`), taken only
@@ -633,7 +641,8 @@ pub(super) fn autorun_cancelled(
 /// and any other state is refused while translating or swimming (`0x20000f`, `0x5ed4f8`), SLEEP
 /// also while turning (`0x5ed4e6`, which falls through into that test). FALLING is in neither
 /// mask. It is the one setter, so the X key, the posture emotes and the AFK sit all go through it.
-pub(super) fn stand_state_refused(reads_dead: bool, move_flags: u32, new_state: u8) -> bool {
+/// A host driving its own body reads the same gate through this export (`benilla-ffi`).
+pub fn stand_state_refused(reads_dead: bool, move_flags: u32, new_state: u8) -> bool {
     use crate::creature_anim::move_flags as f;
     // Health <= 0 (`0x5ed4ac`) or `UNIT_DYNAMIC_FLAGS & 0x20`, a feigner (`0x5ed4b2`), refuses in
     // both directions, so it comes before the stand-up exit.

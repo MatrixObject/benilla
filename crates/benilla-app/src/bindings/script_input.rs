@@ -28,6 +28,8 @@ pub(crate) enum Input {
     TurnOrAction,
     /// `CameraOrSelectOrMoveStart`/`Stop`, bit `0x2`.
     CameraOrSelectOrMove,
+    /// Deviation: the FFI host's held swim ascent; stock 1.12 locomotion ignores it.
+    Ascend,
     /// `Jump()`.
     Jump,
     /// `ToggleRun()`, the walk toggle.
@@ -55,6 +57,7 @@ fn held_input(input: HeldInput) -> Input {
         HeldInput::StrafeRight => Input::StrafeRight,
         HeldInput::TurnOrAction => Input::TurnOrAction,
         HeldInput::CameraOrSelectOrMove => Input::CameraOrSelectOrMove,
+        HeldInput::Ascend => Input::Ascend,
     }
 }
 

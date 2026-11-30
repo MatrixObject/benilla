@@ -62,7 +62,8 @@ pub(crate) const LIFT_OFF: u16 = 192;
 pub(crate) const LAND: u16 = 200;
 
 /// The client's `MOVEMENTFLAGS` bits (cached at `unit+0x9e8`), tested as the binary tests them.
-pub(crate) mod move_flags {
+/// A host driving its own body builds this same word to ask the posture gate (`benilla-ffi`).
+pub mod move_flags {
     pub const FORWARD: u32 = 0x1;
     pub const BACKWARD: u32 = 0x2;
     pub const STRAFE_LEFT: u32 = 0x4;
@@ -211,10 +212,7 @@ impl Special {
         match self {
             Special::Jump => 37,
             Special::Fall => 40,
-            Special::Pose(1) => 96,
-            Special::Pose(3) => 99,
-            Special::Pose(8) => 114,
-            Special::Pose(_) => STAND,
+            Special::Pose(state) => posture_enter_anim(state),
         }
     }
     /// The looping middle.
@@ -222,26 +220,55 @@ impl Special {
         match self {
             Special::Jump => 38,
             Special::Fall => 40,
-            Special::Pose(1) => 97,
-            Special::Pose(3) => 100,
-            Special::Pose(8) => 115,
-            Special::Pose(_) => STAND,
+            Special::Pose(state) => posture_loop_anim(state),
         }
     }
     /// A pose's exit one-shot; a landing is [`jump_land_pick`]'s, so the airborne arm is unused.
     pub(super) fn exit(self) -> u16 {
         match self {
             Special::Jump | Special::Fall => STAND,
-            Special::Pose(1) => 98,
-            Special::Pose(3) => 101,
-            Special::Pose(8) => 116,
-            Special::Pose(_) => STAND,
+            Special::Pose(state) => posture_exit_anim(state),
         }
     }
 
     /// Whether moving cuts the exit short: a pose's stand-up yields to the gait cross-fade at once.
     pub(super) fn interruptible_by_move(self) -> bool {
         matches!(self, Special::Pose(_))
+    }
+}
+
+/// The loop a stand-state posture holds (`UNIT_FIELD_BYTES_1` byte 0): Sit 97, Sleep 100, Kneel
+/// 115; any other byte has no posture to hold. A host driving its own body reads the seated pose
+/// through this rather than a second table; the down and up one-shots are [`posture_enter_anim`]
+/// and [`posture_exit_anim`], which need the model's authored clip lengths to bracket.
+pub fn posture_loop_anim(state: u8) -> u16 {
+    match state {
+        1 => 97,
+        3 => 100,
+        8 => 115,
+        _ => STAND,
+    }
+}
+
+/// The get-down one-shot a posture enters on: SitDown 96, Sleep 99, KneelDown 114. Bracketed by
+/// the model's authored length of the clip, then [`posture_loop_anim`] holds the posture.
+pub fn posture_enter_anim(state: u8) -> u16 {
+    match state {
+        1 => 96,
+        3 => 99,
+        8 => 114,
+        _ => STAND,
+    }
+}
+
+/// The get-up one-shot a posture leaves on: SitUp 98, SleepUp 101, KneelUp 116. Movement cuts it
+/// short ([`Special::interruptible_by_move`]), the gait cross-fade takes over.
+pub fn posture_exit_anim(state: u8) -> u16 {
+    match state {
+        1 => 98,
+        3 => 101,
+        8 => 116,
+        _ => STAND,
     }
 }
 

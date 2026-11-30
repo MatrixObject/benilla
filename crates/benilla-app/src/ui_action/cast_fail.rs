@@ -456,6 +456,25 @@ pub(super) fn cast_fail_text(
     Some(line(strip_tokens(&text)))
 }
 
+/// [`cast_fail_text`] for a caller holding only the wire's three words: the ffi's server-side
+/// refusals come through here so a failed cast prints the client's own line instead of a raw
+/// `SpellCastResult` code. `forms` fills `0x56`'s named arms; the focus, area and mechanic arms
+/// decline to their unfilled templates without a catalog.
+pub fn cast_failure_line(
+    spell: Option<&SpellDisplay>,
+    reason: u8,
+    arg: Option<u32>,
+    forms: Option<&HashMap<u32, ShapeshiftForm>>,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<(&'static str, String)> {
+    let args = FailArgs {
+        arg,
+        forms,
+        ..FailArgs::default()
+    };
+    cast_fail_text(Caster::Player, reason, spell, args, get).map(|line| (line.key, line.text))
+}
+
 /// Deviation: a declined arm's template loses its tokens ("Missing reagent: %s" reads "Missing
 /// reagent") where the reference shows the literal `%s`, because a raw token reads as broken.
 /// Applied to both buffers.

@@ -203,8 +203,26 @@ pub use target::Interact;
 // collider meshes and one frame of usercmd, and reads back the resolved pose. The wrapper's body
 // only converts coordinates and calls `player::mover::step`; no movement logic lives outside.
 pub use player::mover::{MoverFrame, MoverMesh, MoverSession};
+// The posture law, for the same host: `SetStandState`'s silent refusal gate, the clips a stand
+// state enters, holds and leaves on, and the mouse hand-off a posture refuses. A body the DLL
+// drives sits by the client's own rules, not a second copy.
+pub use creature_anim::select::{
+    move_flags, posture_enter_anim, posture_exit_anim, posture_loop_anim,
+};
+pub use player::state::{mouse_hands_off_to_body, stand_state_refused};
+// The quest log's progress law, for the same host: which lines a log advance announces, in what
+// order, and the completion key it lands on. A host that feeds the VM its own quest log toasts by
+// these, not by a second diff.
+pub use ui_quest_log::{quest_progress_events, QuestProgressEvent};
+// The cast-failure reason table (`0x6e1a00`'s three layers), for the ffi's own verdict lane: a
+// host that shows the server's refusal by these prints the client's line, not a raw code.
+pub use ui_action::cast_fail::cast_failure_line;
+// The zone-text naming and election law (`0x67e670` + `0x494780`), for the same host: the DLL's
+// zone-text lane reads the room under the body itself and names it by these rules, not a second copy.
+pub use area::{elect_zone_event, zone_signal, ZoneCache, ZoneSignal};
 // `0x46b140`'s dialog for one realmd refusal byte, so a host that drives the login itself (the UE
 // client's `benilla-ffi`) shows the stock words rather than its own.
+pub use ui_script::load_benilla_ui_fixes;
 pub use ui_script::glue_mgr::{
     glue_realm, logon_disconnect_dialog, logon_refusal_dialog, roster_record,
     FLAG_LOCKED_FOR_TRANSFER, STATUS_CHAR_LIST_FAILED, STATUS_CHAR_LOGIN_LOCKED_FOR_TRANSFER,

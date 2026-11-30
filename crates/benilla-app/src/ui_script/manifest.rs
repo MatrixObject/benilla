@@ -259,6 +259,24 @@ pub(crate) fn load_stock_bindings(script: &mut UiScript) {
     );
 }
 
+/// Loads only the layer's stock-Lua fixes file onto a VM whose stock core has already run. An
+/// external host drives its own core loader but still gets these fixes; it does not get the
+/// layer's own windows, which the host renders or does not need, and whose extra frames the host
+/// would pay for on every UI walk.
+pub fn load_benilla_ui_fixes(script: &UiScript) -> Vec<String> {
+    silenced_ui_load(&mut &*script, |script| {
+        let layer = Addon::layer();
+        let files: Vec<String> = layer
+            .toc
+            .files
+            .iter()
+            .filter(|f| *f == "FrameXMLFixes.xml")
+            .cloned()
+            .collect();
+        layer.load_files(script, &files)
+    })
+}
+
 /// Every [`LAYER_MANIFEST`] entry, in order, after the whole core: the layer loads as more of the
 /// stock load, with no `ADDON_LOADED` and no registry row, as FrameXML does (`0x48ffed`).
 fn load_layer(script: &UiScript) -> Vec<String> {
