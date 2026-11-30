@@ -1784,12 +1784,17 @@ impl Feed {
                 } else {
                     0
                 };
+                // The count gate (`IsConsumableAction`, `0x4e5250`) reads the slot's item
+                // template, so it rides the same push as the icon: an item the bar holds as a
+                // consumable gets its stack number, a mount or a spell never does.
+                let consumable = kind == 0x80
+                    && net::ui_item_slot_template(action).is_some_and(|t| t.consumable);
                 let fresh = ActionSlot {
                     texture,
                     kind,
                     action,
                     count,
-                    consumable: false,
+                    consumable,
                     use_spell: None,
                 };
                 if self.action_slots.get(&id) != Some(&fresh) {
