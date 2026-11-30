@@ -1,4 +1,4 @@
-//! Middle-layer FFI: the two hardcoded particle models the host hangs on units.
+//! Middle-layer FFI: the hardcoded particle models the host hangs on units.
 //!
 //! The melee spurt resolves through three tables the app crate owns in the reference client:
 //! `CreatureDisplayInfo`/`CreatureModelData` name a `UnitBloodLevels` row, whose `UnitBlood`
@@ -67,6 +67,7 @@ pub extern "C" fn bn_blood_effect(
     out: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() {
         return 0;
     }
@@ -100,6 +101,7 @@ pub extern "C" fn bn_blood_effect(
 /// The corpse sparkle's model, the hardcoded "HARDCODED Loot Art" effect.
 #[no_mangle]
 pub extern "C" fn bn_loot_art(world: *mut BnWorld, out: *mut c_char, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() {
         return 0;
     }
@@ -113,4 +115,18 @@ pub extern "C" fn bn_loot_art(world: *mut BnWorld, out: *mut c_char, cap: u32) -
     };
     let path = m2_path(path);
     copy_out(&path, out, cap)
+}
+
+/// The attach record (`0x13`) the engine-spawned effects are armed under: `AddEffect` (`0x6208e0`)
+/// replaces the same record at the same tag, so a corpse's sparkle and its own ding share a slot.
+pub(crate) const HARDCODED_FX_ATTACH: u32 = 0x13;
+
+/// The level-up ding's model, the hardcoded "HARDCODED Unit Level Up" effect (`Spells\LevelUp\LevelUp.mdl`,
+/// the row `0x61f5b0` resolves by name) which the client arms on the `UNIT_FIELD_LEVEL` edge
+/// (`0x6045b0`) and not on `SMSG_LEVELUP_INFO`. benilla-app holds the same name in
+/// `creature_anim::spell_visual::LEVEL_UP_EFFECT`; its sound is the model's own `$SND` event.
+pub(crate) fn level_up_model(world: &mut BnWorld) -> Option<String> {
+    let visuals = visual_catalog(world)?;
+    let (_, path) = visuals.hardcoded_effect("HARDCODED Unit Level Up")?;
+    Some(m2_path(path))
 }

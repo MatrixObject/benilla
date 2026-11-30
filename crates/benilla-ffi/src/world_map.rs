@@ -692,12 +692,19 @@ pub(crate) fn sync(script: &mut UiScript) {
             .map(member_uv)
             .collect();
 
-        // No corpse position and no raid roster in this layer yet: both read as the Lua hide.
+        // `WorldMapCorpse` (`WorldMapFrame.lua:443`): the query's display position, which the
+        // server already moved to a dungeon's entrance. No answer, or a corpse on another map,
+        // is the Lua hide.
+        let corpse_uv = net::ui_corpse()
+            .filter(|c| u32::try_from(c.display_map) == Ok(player.map))
+            .and_then(|c| project(c.display_map as u32, c.position[0], c.position[1]))
+            .filter(|uv| *uv != (0.0, 0.0));
+        // No raid roster in this layer yet: it reads as the Lua hide.
         script.set_world_map_feed(
             player_sel.zone,
             uv,
             player.facing,
-            None,
+            corpse_uv,
             party_uv,
             Vec::new(),
         );

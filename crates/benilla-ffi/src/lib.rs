@@ -18,6 +18,384 @@
 
 use std::collections::HashMap;
 
+/// Live bytes on the DLL's Rust heap. UE's pools (`memreport`) cannot see any of
+/// this, so it is the only way to split the process working set between the host
+/// and the tile caches here.
+mod mem_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn live_mb() -> usize {
+        LIVE.load(Relaxed) / (1024 * 1024)
+    }
+    pub fn peak_mb() -> usize {
+        PEAK.load(Relaxed) / (1024 * 1024)
+    }
+
+    /// A cache's self-reported bytes for the diagnostic line.
+    pub fn to_mb(bytes: usize) -> usize {
+        bytes / (1024 * 1024)
+    }
+
+    /// Live bytes by allocation size class: whether the heap is a few huge
+    /// buffers or a pile of small ones decides which cache is worth attacking.
+    static BUCKETS: [AtomicUsize; 8] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+
+    fn bucket(size: usize) -> usize {
+        // 4K, 64K, 1M, 4M, 16M, 64M, 256M, over.
+        match size {
+            0..=0xfff => 0,
+            0x1000..=0xffff => 1,
+            0x1_0000..=0xf_ffff => 2,
+            0x10_0000..=0x3f_ffff => 3,
+            0x40_0000..=0xff_ffff => 4,
+            0x100_0000..=0x3ff_ffff => 5,
+            _ => 6,
+        }
+    }
+
+    fn add(size: usize, sign: i64) {
+        let b = &BUCKETS[bucket(size)];
+        if sign > 0 {
+            b.fetch_add(size, Relaxed);
+        } else {
+            b.fetch_sub(size, Relaxed);
+        }
+    }
+
+    pub fn histogram() -> String {
+        let mut out = String::from("hist MB[<4K,4-64K,64K-1M,1-4M,4-16M,16-64M,>64M]=");
+        for b in BUCKETS.iter() {
+            out.push_str(&format!("{}/", b.load(Relaxed) / (1024 * 1024)));
+        }
+        out
+    }
+
+    // ---- Attribution: which builder is holding the bytes ----
+    // The caches' own ledgers cover only what keeps a byte counter, and the heap
+    // says the rest is elsewhere. So tag the allocations: fixed indices, one
+    // static table, nothing on this path allocates, and the allocator cannot
+    // recurse into itself.
+    pub const T_ADT: usize = 0;
+    pub const T_COL: usize = 1;
+    pub const T_WMO: usize = 2;
+    pub const T_WFLAT: usize = 3;
+    pub const T_M2: usize = 4;
+    pub const T_RIG: usize = 5;
+    pub const T_TEX: usize = 6;
+    pub const T_NAV: usize = 7;
+    pub const T_SFX: usize = 8;
+    pub const T_UI: usize = 9;
+    pub const T_INST: usize = 10;
+    pub const T_DLOAD: usize = 11;
+    pub const T_WLOAD: usize = 12;
+    pub const T_LIQ: usize = 13;
+    pub const T_DBC: usize = 14;
+    pub const T_ATLAS: usize = 15;
+    pub const T_CHAIN: usize = 16;
+    pub const T_CHAR: usize = 17;
+    /// An exported entry point no family above claims: the host-driven calls whose
+    /// owner is otherwise unnamed.
+    pub const T_CALL: usize = 18;
+    /// The `bn-net` session thread: the socket, the packet decode, and the world
+    /// state it builds.
+    pub const T_NET: usize = 19;
+    pub const T_OTHER: usize = 20;
+    const NSRC: usize = 21;
+    const SRC_NAMES: [&str; NSRC] = [
+        "adt", "col", "wmo", "wflat", "m2", "rig", "tex", "nav", "sfx", "ui", "inst", "dload",
+        "wload", "liq", "dbc", "atlas", "chain", "char", "call", "net", "other",
+    ];
+    static SRC_LIVE: [AtomicUsize; NSRC] = [const { AtomicUsize::new(0) }; NSRC];
+
+    thread_local! {
+        static TAG: std::cell::Cell<usize> = const { std::cell::Cell::new(T_OTHER) };
+    }
+
+    /// A block at least this large has its taking tag recorded by pointer, so a
+    /// free is credited to the builder that allocated it rather than to whatever
+    /// happened to be running when it dropped. Below this the tag is whichever is
+    /// current on both sides, which smears only the small share of the bytes.
+    const MIN_TRACK: usize = 16 << 10;
+    const TABLE: usize = 1 << 18;
+    const PROBE: usize = 16;
+    const PTR_MASK: usize = (1usize << 48) - 1;
+    /// A freed slot keeps its pointer and loses its tag: a probe that stopped at
+    /// an empty slot would walk past the block it was looking for, and that free
+    /// would then be credited to whatever tag was current, smearing the columns.
+    const TOMB: usize = PTR_MASK + 1;
+    /// The pointer with `(tag + 1) << 48` packed above it; 0 is an empty slot.
+    static SLOT: [AtomicUsize; TABLE] = [const { AtomicUsize::new(0) }; TABLE];
+    /// Frees the table could not place: the columns are only as good as this stays small.
+    static SRC_LOST: AtomicUsize = AtomicUsize::new(0);
+
+    /// `BN_OTHER_TRACE=1` names the `other` blocks: the columns say how much, this says who.
+    /// Capture allocates, so a thread-local flag keeps the hook out of its own backtrace.
+    static OTHER_ON: AtomicBool = AtomicBool::new(false);
+    static OTHER_HELD: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+    thread_local! {
+        static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub fn other_trace(on: bool) {
+        OTHER_ON.store(on, Relaxed);
+    }
+
+    /// One frame of a `std::backtrace` render: `N: <symbol>` (an unsymbolicated
+    /// Windows frame is `N: 0x..`, which still groups signatures).
+    fn frame_line(line: &str) -> Option<String> {
+        let (head, rest) = line.trim().split_once(':')?;
+        if !head.chars().all(|c| c.is_ascii_digit()) || head.is_empty() {
+            return None;
+        }
+        let rest = rest.trim();
+        (!rest.is_empty()).then(|| rest.to_string())
+    }
+
+    fn tag_alloc(p: usize, size: usize) {
+        let tag = TAG.with(|t| t.get());
+        if size >= MIN_TRACK {
+            record(p, tag);
+        }
+        SRC_LIVE[tag].fetch_add(size, Relaxed);
+        if tag == T_OTHER && OTHER_ON.load(Relaxed) && size >= (1 << 20) {
+            let busy = CAPTURING.with(|c| c.replace(true));
+            if !busy {
+                let sig = std::backtrace::Backtrace::force_capture().to_string();
+                let frames: Vec<String> = sig
+                    .lines()
+                    .filter_map(frame_line)
+                    .filter(|f| !f.contains("mem_count") && !f.contains("backtrace"))
+                    .take(6)
+                    .collect();
+                let key = if frames.is_empty() {
+                    sig.lines().take(6).collect::<Vec<_>>().join(" | ")
+                } else {
+                    frames.join(" <- ")
+                };
+                let mut total = 0;
+                let mut say = false;
+                {
+                    let mut held = OTHER_HELD.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = held.len() < 48;
+                    match held.iter_mut().find(|(k, _, _)| *k == key) {
+                        Some((_, bytes, mark)) => {
+                            *bytes += size;
+                            total = *bytes;
+                            // One line per step: the log tail then reads as a ranking.
+                            let step = total / (32 << 20);
+                            say = step > *mark;
+                            *mark = step;
+                        }
+                        None if room => {
+                            held.push((key.clone(), size, 0));
+                            total = size;
+                            say = true;
+                        }
+                        None => {}
+                    }
+                }
+                // Logged with the flag still up: the sink's own write must not recurse here.
+                if say {
+                    log(&format!(
+                        "bn_other: {} MB from this site, {} bytes now <- {key}\n",
+                        total / (1 << 20),
+                        size
+                    ));
+                }
+                CAPTURING.with(|c| c.set(false));
+            }
+        }
+    }
+
+    fn slot(p: usize) -> usize {
+        (p.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) & (TABLE - 1)
+    }
+
+    fn record(p: usize, tag: usize) {
+        let mut free = None;
+        let mut i = slot(p);
+        for _ in 0..PROBE {
+            let cur = SLOT[i].load(Relaxed);
+            if cur == 0 || cur == TOMB {
+                if free.is_none() {
+                    free = Some(i);
+                }
+            } else if (cur & PTR_MASK) == p {
+                SLOT[i].store(p | ((tag + 1) << 48), Relaxed);
+                return;
+            }
+            i = (i + 1) & (TABLE - 1);
+        }
+        if let Some(j) = free {
+            SLOT[j].store(p | ((tag + 1) << 48), Relaxed);
+        }
+    }
+
+    fn release(p: usize) -> Option<usize> {
+        let mut i = slot(p);
+        for _ in 0..PROBE {
+            let cur = SLOT[i].load(Relaxed);
+            if cur == 0 {
+                return None;
+            }
+            if cur != TOMB && (cur & PTR_MASK) == p {
+                SLOT[i].store(TOMB, Relaxed);
+                return Some((cur >> 48) - 1);
+            }
+            i = (i + 1) & (TABLE - 1);
+        }
+        None
+    }
+
+    fn tag_free(p: usize, size: usize) {
+        let tag = if size >= MIN_TRACK {
+            match release(p) {
+                Some(t) => t,
+                None => {
+                    SRC_LOST.fetch_add(1, Relaxed);
+                    TAG.with(|t| t.get())
+                }
+            }
+        } else {
+            TAG.with(|t| t.get())
+        };
+        let _ = SRC_LIVE[tag].fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(size)));
+    }
+
+    pub fn sources() -> String {
+        let mut out = String::from("src MB[");
+        out.push_str(&SRC_NAMES.join(","));
+        out.push_str("]=");
+        for s in SRC_LIVE.iter() {
+            out.push_str(&format!("{}/", s.load(Relaxed) / (1024 * 1024)));
+        }
+        out.push_str(&format!(" lost={}", SRC_LOST.load(Relaxed)));
+        out
+    }
+
+    /// Attribute everything allocated while the guard lives to `id`.
+    #[must_use]
+    pub struct Guard(usize);
+
+    pub fn in_tag(id: usize) -> Guard {
+        Guard(TAG.with(|t| {
+            let prev = t.get();
+            t.set(id);
+            prev
+        }))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TAG.with(|t| t.set(self.0));
+        }
+    }
+
+    /// Log the heap every time it crosses another 50 MB, named for the call the
+    /// host was making: the size classes say what shape the resident data is,
+    /// this says at which step of the stream the ramp took it on.
+    pub fn watch(what: &str) {
+        static LAST: AtomicUsize = AtomicUsize::new(0);
+        const STEP: usize = 50 << 20;
+        let live = LIVE.load(Relaxed);
+        if live / STEP == LAST.load(Relaxed) / STEP {
+            return;
+        }
+        LAST.store(live, Relaxed);
+        log(&format!(
+            "bn_mem: watch {what} live={}MB peak={}MB | {} | {}\n",
+            live / (1 << 20),
+            PEAK.load(Relaxed) / (1 << 20),
+            histogram(),
+            sources()
+        ));
+    }
+
+    /// `BENILLA_MEMLOG=<path>` appends the census there. A packaged UE launch
+    /// detaches the process's std handles, so stderr reaches nobody.
+    pub fn log(line: &str) {
+        use std::io::Write;
+        static SINK: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+        let sink = SINK.get_or_init(|| {
+            OTHER_ON.store(std::env::var("BN_OTHER_TRACE").is_ok(), Relaxed);
+            let path = std::env::var("BENILLA_MEMLOG").ok();
+            Mutex::new(path.and_then(|p| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .ok()
+            }))
+        });
+        if let Ok(mut guard) = sink.lock() {
+            if let Some(file) = guard.as_mut() {
+                let _ = file.write_all(line.as_bytes()).and_then(|_| file.flush());
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, allow(dead_code))]
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(layout) };
+            if !p.is_null() {
+                add(layout.size(), 1);
+                PEAK.fetch_max(
+                    LIVE.fetch_add(layout.size(), Relaxed) + layout.size(),
+                    Relaxed,
+                );
+                tag_alloc(p as usize, layout.size());
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            add(layout.size(), -1);
+            LIVE.fetch_sub(layout.size(), Relaxed);
+            tag_free(p as usize, layout.size());
+            unsafe { System.dealloc(p, layout) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let q = unsafe { System.realloc(p, layout, new_size) };
+            if !q.is_null() {
+                add(new_size, 1);
+                add(layout.size(), -1);
+                LIVE.fetch_add(new_size, Relaxed);
+                LIVE.fetch_sub(layout.size(), Relaxed);
+                PEAK.fetch_max(LIVE.load(Relaxed), Relaxed);
+                tag_free(p as usize, layout.size());
+                tag_alloc(q as usize, new_size);
+            }
+            q
+        }
+    }
+
+    // The dll's own allocator. A debug build already has one: `benilla_app`'s
+    // `assert_no_alloc` tripwire, `#[cfg(debug_assertions)]`, and two
+    // `#[global_allocator]` in one link is an error — so the census rides the release
+    // build, which is the one that ships and the one `BENILLA_MEMLOG` is read from.
+    #[cfg(not(debug_assertions))]
+    #[global_allocator]
+    static ALLOC: Counting = Counting;
+}
+
 use std::ffi::c_char;
 
 use benilla_ui::script::{GossipMenu, GossipOptionView, GossipQuestRow, QuestPanel, QuestState};
@@ -93,15 +471,20 @@ mod quest_markers;
 // ---- The wire chat line as the stock UI's `CHAT_MSG_*` event ----
 
 mod chat_vm;
+mod social;
 
 // ---- The gossip menu: the text latch, the stock `GossipFrame`'s show, its selects ----
 
 mod gossip_vm;
+mod battlefield_vm;
 mod quest_log_vm;
 
 // ---- The ground ring under the selected unit: footprint, fade and selector colour ----
 
 mod selection_ring;
+mod water_fx;
+
+use water_fx::State as WaterFxState;
 
 // ---- The blob shadow under every unit: footprint, ground projection and CVar gate ----
 
@@ -110,6 +493,7 @@ mod blob_shadow;
 // ---- The health-bar plate over a unit: its gate, its seat, and the widget layer's states ----
 
 mod nameplates;
+mod npc_text;
 mod smart_rect;
 
 // ---- The ghost body's alpha factor and tint from spell 8326's state kit ----
@@ -119,11 +503,13 @@ mod ghost;
 // ---- The melee spurt and corpse sparkle models: hardcoded effects resolved off the chain ----
 
 mod fx;
+mod spell_visual;
 
 mod exterior;
 
 // ---- In-game interface feed: session state in, FrameXML model; verbs back out ----
 
+mod cooldown_paint;
 mod ui_feed;
 
 // ---- The world map (M): the DBC catalog and the per-frame selection/blip feed ----
@@ -140,6 +526,14 @@ mod tutorial;
 
 mod item_vm;
 
+// ---- The spell tooltips: the cells the stock builders ask the spell cache for ----
+
+mod spell_vm;
+
+// ---- The player's cooldowns: the client's `SpellHistory`, the action bar's timers ----
+
+mod cooldowns;
+
 // ---- The chain's Blizzard LoadOnDemand addons, so `UIParentLoadAddOn` can load one ----
 
 mod chain_addons;
@@ -147,6 +541,10 @@ mod chain_addons;
 // ---- The talent window's pages, ranks and learn clicks ----
 
 mod talent_vm;
+
+// ---- The trainer window's services, costs and learn clicks ----
+
+mod trainer_vm;
 
 // ---- The bag buttons' item-push cards: the icon quad posed for the host's 2D pass ----
 
@@ -175,6 +573,10 @@ mod greeting;
 // ---- kira's mix into the machine's output (cpal 0.17, the workspace's lock) ----
 
 mod audio_out;
+
+// ---- The minimap's nearest-capital marker: the six `AreaTable` city rows and their world rects ----
+
+mod capital;
 
 use std::io::Cursor;
 
@@ -256,6 +658,10 @@ pub struct BnWorld {
     /// loaded once on the first `bn_spell_info` and reused every query.
     spells: Option<benilla_formats::SpellCatalog>,
 
+    spell_visual: spell_visual::VisualState,
+
+    water_fx: WaterFxState,
+
     /// Parsed WMO geometry by root path, shared by every placement of a model.
     wmo_models: HashMap<String, std::sync::Arc<Vec<benilla_formats::RenderSubmesh>>>,
 
@@ -304,12 +710,22 @@ pub struct BnWorld {
     loading_screens: Option<benilla_formats::LoadingScreenCatalog>,
     game_tips: Option<benilla_formats::GameTipsCatalog>,
     maps: Option<benilla_formats::MapCatalog>,
+
+    /// Area-trigger volumes and the reference's one-shot entry latch for the current world.
+    area_triggers: Option<benilla_formats::AreaTriggerCatalog>,
+    inside_area_trigger: Option<(u32, u32)>,
+
+    /// `AreaTable.dbc` plus the `WorldMapArea.dbc` rects of its capital rows, read once on the
+    /// first minimap frame (`capital`).
+    capitals: Option<capital::Capitals>,
 }
 
 impl BnWorld {
     /// Load `CharSections.dbc` unless already cached. `false` = no chain or a
     /// read error (the caller keeps its previous failure code).
     fn ensure_char_sections(&mut self) -> bool {
+        let _src = mem_count::in_tag(mem_count::T_DBC);
+
         if self.char_sections.is_none() {
             let Some(chain) = self.chain.as_mut() else {
                 return false;
@@ -323,6 +739,8 @@ impl BnWorld {
     }
 
     fn ensure_item_display(&mut self) -> bool {
+        let _src = mem_count::in_tag(mem_count::T_DBC);
+
         if self.item_display.is_none() {
             let Some(chain) = self.chain.as_mut() else {
                 return false;
@@ -336,6 +754,8 @@ impl BnWorld {
     }
 
     fn ensure_char_geosets(&mut self) -> bool {
+        let _src = mem_count::in_tag(mem_count::T_DBC);
+
         if self.char_geosets.is_none() {
             let Some(chain) = self.chain.as_mut() else {
                 return false;
@@ -346,6 +766,19 @@ impl BnWorld {
             self.char_geosets = Some(g);
         }
         true
+    }
+
+    /// Load the capital-city tables unless already cached. `false` = no chain or a read error.
+    fn ensure_capitals(&mut self) -> bool {
+        let _src = mem_count::in_tag(mem_count::T_DBC);
+
+        if self.capitals.is_none() {
+            let Some(chain) = self.chain.as_mut() else {
+                return false;
+            };
+            self.capitals = capital::Capitals::load(chain);
+        }
+        self.capitals.is_some()
     }
 }
 
@@ -422,6 +855,7 @@ fn open_archives(data: &Path) -> Vec<Archive> {
 #[no_mangle]
 
 pub extern "C" fn bn_init(data_dir: *const c_char) -> *mut BnWorld {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     let dir = match cstr_to_str(data_dir) {
         Some(s) => s,
 
@@ -434,17 +868,45 @@ pub extern "C" fn bn_init(data_dir: *const c_char) -> *mut BnWorld {
         return std::ptr::null_mut();
     }
 
-    let archives = open_archives(data);
+    let archives;
+    {
+        let _src = mem_count::in_tag(mem_count::T_CHAIN);
+
+        archives = open_archives(data);
+    }
 
     if archives.is_empty() {
         return std::ptr::null_mut();
     }
 
-    let chain = benilla_formats::Chain::open(data).ok();
+    let mut chain;
+    {
+        let _src = mem_count::in_tag(mem_count::T_CHAIN);
+
+        chain = benilla_formats::Chain::open(data).ok();
+    }
 
     if let Some(chain) = chain.as_ref() {
         net::set_login_locale(chain.locale().tag());
     }
+    let emotes = chain.as_mut().and_then(|chain| {
+        let _src = mem_count::in_tag(mem_count::T_DBC);
+        benilla_formats::load_emote_sound_catalog(chain)
+            .ok()
+            .map(std::sync::Arc::new)
+    });
+    net::seat_emotes(emotes);
+    let emote_texts = chain.as_mut().and_then(|chain| {
+        let _src = mem_count::in_tag(mem_count::T_DBC);
+        benilla_formats::load_emote_text_catalog(chain)
+            .ok()
+            .map(std::sync::Arc::new)
+    });
+    net::seat_emote_texts(emote_texts);
+    let area_triggers = chain.as_mut().and_then(|chain| {
+        let _src = mem_count::in_tag(mem_count::T_DBC);
+        benilla_formats::load_area_trigger_catalog(chain).ok()
+    });
 
     // The soundscape thread opens its own chain here; nothing is read until the first world tick.
     audio::set_data_dir(dir);
@@ -465,6 +927,10 @@ pub extern "C" fn bn_init(data_dir: *const c_char) -> *mut BnWorld {
         lights: None,
 
         spells: None,
+
+        spell_visual: Default::default(),
+
+        water_fx: Default::default(),
 
         wmo_models: HashMap::new(),
 
@@ -498,12 +964,18 @@ pub extern "C" fn bn_init(data_dir: *const c_char) -> *mut BnWorld {
         game_tips: None,
 
         maps: None,
+
+        area_triggers,
+        inside_area_trigger: None,
+
+        capitals: None,
     }))
 }
 
 #[no_mangle]
 
 pub extern "C" fn bn_shutdown(world: *mut BnWorld) {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if !world.is_null() {
         let _ = unsafe { Box::from_raw(world) };
     }
@@ -514,6 +986,7 @@ pub extern "C" fn bn_shutdown(world: *mut BnWorld) {
 #[no_mangle]
 
 pub extern "C" fn bn_num_archives(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -601,6 +1074,8 @@ fn build_tile_flat(bytes: &[u8]) -> Option<TileFlat> {
 /// [`build_tile_flat`] over an already parsed mesh (the tile worker parses
 /// once and uses it for both the render tile and the collision tile).
 fn build_tile_flat_mesh(tile: &benilla_formats::TileMesh) -> Option<TileFlat> {
+    let _src = mem_count::in_tag(mem_count::T_ADT);
+
     if tile.chunks.is_empty() {
         return None;
     }
@@ -813,12 +1288,21 @@ struct TilePreps {
     entries: HashMap<String, Option<Arc<TilePrep>>>,
 
     order: VecDeque<String>,
+
+    /// Bytes held by the parsed tiles in `entries`. A worker in-flight marker
+    /// (`None`) is not parsed data yet and counts as nothing.
+    bytes: usize,
 }
 
 /// The host spawns wanted tiles nearest-first, so a few prepared tiles are
 /// always enough lead; the body also parks its own 5x5 walking window (the
 /// ring a border step needs, one tile early), so this covers both.
 const TILE_PREFETCH_BUDGET: usize = 32;
+
+/// Bytes the prepared-tile ring holds. The count above never bounded anything
+/// that mattered: a parsed tile is tens of MB, so the 32-tile ring ran to
+/// hundreds of MB of the process on its own.
+const TILE_PREP_BYTES: usize = 512 << 20;
 
 fn tile_prep_cache() -> &'static Mutex<TilePreps> {
     static CACHE: OnceLock<Mutex<TilePreps>> = OnceLock::new();
@@ -828,17 +1312,155 @@ fn tile_prep_cache() -> &'static Mutex<TilePreps> {
             entries: HashMap::new(),
 
             order: VecDeque::new(),
+
+            bytes: 0,
         })
     })
 }
 
+/// Bytes a parsed tile keeps. The MCNK sheets dominate: a chunk carries its
+/// 145x145 heights and normals plus up to four 128x128 alpha maps, and a tile
+/// is 256 of them. An estimate, like `wmo_flat_size` is.
+fn tile_prep_bytes(prep: &TilePrep) -> usize {
+    let chunk = prep
+        .mcnk
+        .iter()
+        .map(|c| {
+            std::mem::size_of::<McnkChunk>()
+                + c.heights.as_ref().map_or(0, |h| h.heights.len() * 4)
+                + c.normals.as_ref().map_or(0, |n| n.normals.len() * 3)
+                + c.alpha.as_ref().map_or(0, |a| a.data.len())
+                + c.shadow.as_ref().map_or(0, |s| s.shadow_map.len())
+                + c.layers.as_ref().map_or(0, |l| l.layers.len() * 16)
+                + c.liquids
+                    .iter()
+                    .map(|q| q.vertices.len() * 8 + 72)
+                    .sum::<usize>()
+        })
+        .sum::<usize>();
+
+    let flat = prep.flat.as_ref().map(tile_flat_bytes).unwrap_or(0);
+
+    std::mem::size_of::<TilePrep>()
+        + prep.mcnk.len() * std::mem::size_of::<McnkChunk>()
+        + chunk
+        + flat
+        + prep.wmo_doodads.len() * std::mem::size_of::<WmoDoodadInst>()
+}
+
+fn tile_flat_bytes(flat: &TileFlat) -> usize {
+    let chunk = flat
+        .chunks
+        .iter()
+        .map(|c| {
+            std::mem::size_of::<TerrainChunkRange>()
+                + c.tex.len()
+                + c.layers.iter().map(|l| l.len() + 24).sum::<usize>()
+                + c.alpha.as_ref().map_or(0, |a| a.len())
+                + c.shadow.as_ref().map_or(0, |s| s.len())
+        })
+        .sum::<usize>();
+
+    std::mem::size_of::<TileFlat>()
+        + flat.verts.len() * std::mem::size_of::<BnVertex>()
+        + flat.tcolors.len() * 4
+        + flat.idx.len() * 2
+        + chunk
+        + flat.wmos.len() * std::mem::size_of::<benilla_formats::WmoInstance>()
+        + flat.doodads.len() * std::mem::size_of::<benilla_formats::Doodad>()
+        + flat.lverts.len() * std::mem::size_of::<BnVertex>()
+        + flat.ldepth.len() * 4
+        + flat.lidx.len() * 2
+        + flat.liquids.len() * std::mem::size_of::<LiquidRange>()
+}
+
+/// Bytes a baked placement's flat carries: the vertex run the host copies, its
+/// MOCV colours, the indices and the batch table.
+fn flat_weight(flat: &WmoFlat) -> usize {
+    flat.verts.len() * std::mem::size_of::<BnVertex>()
+        + flat.colors.len() * 4
+        + flat.idx.len() * 4
+        + flat.subs.len() * std::mem::size_of::<WmoSub>()
+}
+
+fn col_mesh_weight(mesh: &benilla_formats::CollisionMesh) -> usize {
+    mesh.positions.len() * 12 + mesh.indices.len() * 4
+}
+
+/// What the world handle itself keeps between tile loads: the baked flats of
+/// the current tile's buildings and props, their collision gather, the active
+/// tile's parse and the body's walking window. None of it is a cache with a
+/// budget, so the census has to say what it weighs.
+fn world_retained(w: &BnWorld) -> [usize; 5] {
+    let wmo_flat = w.wmo_flats.values().map(|f| flat_weight(f)).sum();
+    let doodad_flat = w.doodad_flats.values().map(flat_weight).sum();
+    let collision = w.wmo_collision.values().map(col_mesh_weight).sum();
+    let active = w
+        .tile
+        .as_ref()
+        .map(tile_flat_bytes)
+        .unwrap_or(0)
+        .saturating_add(w.mcnk.len() * std::mem::size_of::<McnkChunk>());
+    let mover = w
+        .player
+        .as_ref()
+        .map(player::Player::mem_bytes)
+        .unwrap_or(0);
+    [wmo_flat, doodad_flat, collision, active, mover]
+}
+
+/// Cross-check for `tile_prep_bytes`, printed in the census: how many cached
+/// chunks really carry their height sheet and how big those sheets are.
+fn prep_probe() -> (usize, usize, usize) {
+    tile_prep_cache().lock().map_or((0, 0, 0), |c| {
+        let mut chunks = 0;
+        let mut heights_kb = 0usize;
+        let mut verts = 0;
+        for prep in c.entries.values().filter_map(|p| p.as_ref()) {
+            for k in &prep.mcnk {
+                if let Some(h) = &k.heights {
+                    chunks += 1;
+                    heights_kb += h.heights.len() * 4 / 1024;
+                }
+            }
+            if let Some(f) = &prep.flat {
+                verts += f.verts.len();
+            }
+        }
+        (chunks, heights_kb, verts)
+    })
+}
+
+fn tile_prep_take(cache: &mut TilePreps, key: &str) -> Option<Option<Arc<TilePrep>>> {
+    let prep = cache.entries.remove(key)?;
+    cache.bytes -= prep.as_ref().map_or(0, |p| tile_prep_bytes(p));
+    if let Some(pos) = cache.order.iter().position(|k| k == key) {
+        cache.order.remove(pos);
+    }
+    Some(prep)
+}
+
+fn tile_prep_put(cache: &mut TilePreps, key: String, prep: Option<Arc<TilePrep>>) {
+    cache.bytes += prep.as_ref().map_or(0, |p| tile_prep_bytes(p));
+    if let Some(old) = cache.entries.insert(key.clone(), prep) {
+        cache.bytes -= old.as_ref().map_or(0, |p| tile_prep_bytes(p));
+    }
+    if !cache.order.contains(&key) {
+        cache.order.push_back(key);
+    }
+    tile_prep_trim(cache);
+    mem_count::watch("prep");
+}
+
 fn tile_prep_trim(cache: &mut TilePreps) {
-    while cache.order.len() > TILE_PREFETCH_BUDGET {
+    while cache.order.len() > TILE_PREFETCH_BUDGET || cache.bytes > TILE_PREP_BYTES {
         let Some(old) = cache.order.pop_front() else {
             return;
         };
 
-        cache.entries.remove(&old);
+        if let Some(prep) = cache.entries.remove(&old) {
+            cache.bytes -= prep.as_ref().map_or(0, |p| tile_prep_bytes(p));
+        }
     }
 }
 
@@ -852,11 +1474,19 @@ struct TileCols {
     entries: HashMap<String, player::TileCol>,
 
     order: VecDeque<String>,
+
+    /// Bytes held by the parked collision tiles (`player::TileCol::bytes`).
+    bytes: usize,
 }
 
 /// The body's 3x3 window, the parked ring around it (the 5x5 prefetch makes a
 /// border step ready before it happens), and the tiles it just left.
 const COLLISION_TILE_BUDGET: usize = 32;
+
+/// Bytes the parked collision ring holds, for the same reason as
+/// `TILE_PREP_BYTES`: a folded city tile is mostly triangles, and the count
+/// alone let the ring grow to whatever the surroundings happened to hold.
+const TILE_COL_BYTES: usize = 512 << 20;
 
 fn tile_cols() -> &'static Mutex<TileCols> {
     static CACHE: OnceLock<Mutex<TileCols>> = OnceLock::new();
@@ -866,6 +1496,8 @@ fn tile_cols() -> &'static Mutex<TileCols> {
             entries: HashMap::new(),
 
             order: VecDeque::new(),
+
+            bytes: 0,
         })
     })
 }
@@ -881,6 +1513,7 @@ pub(crate) fn collision_tile_take(map: &str, tx: i32, ty: i32) -> Option<player:
     let mut cache = tile_cols().lock().ok()?;
 
     let col = cache.entries.remove(&key)?;
+    cache.bytes -= col.bytes();
 
     if let Some(pos) = cache.order.iter().position(|k| k == &key) {
         cache.order.remove(pos);
@@ -899,17 +1532,26 @@ fn collision_tile_put_key(key: String, col: player::TileCol) {
         return;
     };
 
-    if cache.entries.insert(key.clone(), col).is_none() {
+    let bytes = col.bytes();
+    if let Some(prev) = cache.entries.insert(key.clone(), col) {
+        cache.bytes -= prev.bytes();
+    }
+    cache.bytes += bytes;
+
+    if !cache.order.contains(&key) {
         cache.order.push_back(key);
     }
 
-    while cache.order.len() > COLLISION_TILE_BUDGET {
+    while cache.order.len() > COLLISION_TILE_BUDGET || cache.bytes > TILE_COL_BYTES {
         let Some(old) = cache.order.pop_front() else {
             return;
         };
 
-        cache.entries.remove(&old);
+        if let Some(col) = cache.entries.remove(&old) {
+            cache.bytes -= col.bytes();
+        }
     }
+    mem_count::watch("col");
 }
 
 fn tile_worker() {
@@ -919,6 +1561,8 @@ fn tile_worker() {
         let _ = std::thread::Builder::new()
             .name("bn-tile".to_string())
             .spawn(|| {
+                let _src = mem_count::in_tag(mem_count::T_ADT);
+
                 let mut chain: Option<(String, benilla_formats::Chain)> = None;
 
                 loop {
@@ -947,6 +1591,8 @@ fn tile_worker() {
                     let job_t0 = std::time::Instant::now();
 
                     if chain.as_ref().map_or(true, |(d, _)| d != &job.dir) {
+                        let _src = mem_count::in_tag(mem_count::T_CHAIN);
+
                         chain = benilla_formats::Chain::open(Path::new(&job.dir))
                             .ok()
                             .map(|c| (job.dir.clone(), c));
@@ -1052,11 +1698,13 @@ fn tile_worker() {
 
                     let parse_ms = job_t0.elapsed().as_secs_f64() * 1000.0;
 
+                    mem_count::watch("worker");
+
                     if let Ok(mut cache) = tile_prep_cache().lock() {
                         // A trimmed request is not resurrected: the host only
                         // keeps entries it still wants.
                         if cache.entries.contains_key(&job.key) {
-                            cache.entries.insert(job.key.clone(), prep.map(Arc::new));
+                            tile_prep_put(&mut cache, job.key.clone(), prep.map(Arc::new));
                         }
                     }
 
@@ -1139,6 +1787,7 @@ pub extern "C" fn bn_tile_prefetch(
     x: i32,
     z: i32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 2;
     }
@@ -1224,11 +1873,7 @@ fn prefetch_tile_inner(w: &BnWorld, map: &str, x: i32, z: i32, front: bool) -> u
             Some(None) => {}
 
             None => {
-                cache.entries.insert(key.clone(), None);
-
-                cache.order.push_back(key.clone());
-
-                tile_prep_trim(&mut cache);
+                tile_prep_put(&mut cache, key.clone(), None);
 
                 queued = false;
             }
@@ -1281,6 +1926,8 @@ pub extern "C" fn bn_load_tile(
 
     z: i32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_INST);
+
     if world.is_null() {
         return 0;
     }
@@ -1305,13 +1952,59 @@ pub extern "C" fn bn_load_tile(
         return w.mcnk.len() as u32;
     }
 
+    mem_count::log(&format!(
+        "bn_mem: ffi heap live={}MB peak={}MB | MB preps={} cols={} wmo_flats={} doodads={} m2={} | \
+         n preps={} cols={} wmo_models={} wmo={} groups={} liquid={} atlas={} | {} \
+         | {probe} | {retained} | MB tex={tex} | {src} | loading {map} {x},{z}\n",
+        mem_count::live_mb(),
+        mem_count::peak_mb(),
+        mem_count::to_mb(tile_prep_cache().lock().map(|c| c.bytes).unwrap_or(0)),
+        mem_count::to_mb(tile_cols().lock().map(|c| c.bytes).unwrap_or(0)),
+        mem_count::to_mb(wmo_flat_cache().lock().map(|c| c.bytes as usize).unwrap_or(0)),
+        mem_count::to_mb(doodad_mesh_cache().lock().map(|c| c.weight).unwrap_or(0)),
+        mem_count::to_mb(m2_cache().lock().map(|c| c.bytes).unwrap_or(0)),
+        tile_prep_cache().lock().map(|c| c.entries.len()).unwrap_or(usize::MAX),
+        tile_cols().lock().map(|c| c.entries.len()).unwrap_or(usize::MAX),
+        w.wmo_models.len(),
+        wmo_cache().lock().map(|c| c.len()).unwrap_or(usize::MAX),
+        wmo_groups().lock().map(|c| c.len()).unwrap_or(usize::MAX),
+        wmo_liquid_cache()
+            .lock()
+            .map(|c| c.len())
+            .unwrap_or(usize::MAX),
+        liquid_atlas_cache()
+            .lock()
+            .map(|c| c.len())
+            .unwrap_or(usize::MAX),
+        mem_count::histogram(),
+        probe = {
+            let (ch, hkb, vtx) = prep_probe();
+            format!("probe ch={ch} hgt={hkb}KB vtx={vtx}")
+        },
+        retained = {
+            let [wf, dd, cm, act, mv] = world_retained(w);
+            format!(
+                "MB flat_wmo={} flat_dd={} wmo_col={} active={} mover={}",
+                mem_count::to_mb(wf),
+                mem_count::to_mb(dd),
+                mem_count::to_mb(cm),
+                mem_count::to_mb(act),
+                mem_count::to_mb(mv)
+            )
+        },
+        src = mem_count::sources(),
+        tex = mem_count::to_mb(
+            TEX_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize
+        ),
+    ));
+
     // A prefetched tile was read and parsed off the game thread: take it over
     // without touching the MPQ. The cache held the only reference, so the
     // unwrap never copies; a failed prep falls through to the direct path.
     let prefetched = tile_prep_cache()
         .lock()
         .ok()
-        .and_then(|mut c| c.entries.remove(&path_lower))
+        .and_then(|mut c| tile_prep_take(&mut c, &path_lower))
         .flatten()
         .and_then(|p| Arc::try_unwrap(p).ok());
 
@@ -1398,6 +2091,7 @@ pub extern "C" fn bn_stream_tiles(
     out: *mut i32,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
@@ -1441,6 +2135,7 @@ pub extern "C" fn bn_stream_tiles(
 /// the centre at the origin, mirrored and in the same units.
 #[no_mangle]
 pub extern "C" fn bn_tile_center(world: *const BnWorld, out: *mut f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1461,6 +2156,7 @@ pub extern "C" fn bn_tile_center(world: *const BnWorld, out: *mut f32) -> u32 {
 #[no_mangle]
 
 pub extern "C" fn bn_terrain_vertex_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -1477,6 +2173,7 @@ pub extern "C" fn bn_terrain_vertex_count(world: *const BnWorld) -> u32 {
 #[no_mangle]
 
 pub extern "C" fn bn_terrain_index_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -1497,6 +2194,7 @@ pub extern "C" fn bn_terrain_fill_vertices(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1520,6 +2218,7 @@ pub extern "C" fn bn_terrain_fill_vertices(
 #[no_mangle]
 
 pub extern "C" fn bn_terrain_fill_colors(world: *const BnWorld, out: *mut u8, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1542,6 +2241,7 @@ pub extern "C" fn bn_terrain_fill_colors(world: *const BnWorld, out: *mut u8, ca
 #[no_mangle]
 
 pub extern "C" fn bn_terrain_fill_indices(world: *const BnWorld, out: *mut u16, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1560,6 +2260,7 @@ pub extern "C" fn bn_terrain_fill_indices(world: *const BnWorld, out: *mut u16, 
 /// Liquid meshes (wet MCLQ surfaces) in the loaded tile (0 when no tile).
 #[no_mangle]
 pub extern "C" fn bn_liquid_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -1571,6 +2272,7 @@ pub extern "C" fn bn_liquid_count(world: *const BnWorld) -> u32 {
 /// 1 ocean, 2 magma). Returns 1 on success.
 #[no_mangle]
 pub extern "C" fn bn_liquid_range(world: *const BnWorld, i: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1589,6 +2291,7 @@ pub extern "C" fn bn_liquid_range(world: *const BnWorld, i: u32, out: *mut u32) 
 /// Liquid vertex count the UE side should pre-allocate.
 #[no_mangle]
 pub extern "C" fn bn_liquid_vertex_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -1599,6 +2302,7 @@ pub extern "C" fn bn_liquid_vertex_count(world: *const BnWorld) -> u32 {
 /// Liquid index count the UE side should pre-allocate.
 #[no_mangle]
 pub extern "C" fn bn_liquid_index_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -1613,6 +2317,7 @@ pub extern "C" fn bn_liquid_fill_vertices(
     out: *mut BnVertex,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1626,6 +2331,7 @@ pub extern "C" fn bn_liquid_fill_vertices(
 /// Fill `out` (pre-allocated) with liquid triangle indices. Returns count written.
 #[no_mangle]
 pub extern "C" fn bn_liquid_fill_indices(world: *const BnWorld, out: *mut u16, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1643,6 +2349,7 @@ pub extern "C" fn bn_liquid_fill_indices(world: *const BnWorld, out: *mut u16, c
 /// (and its alpha), on WMO water it is the authored per-vertex opacity.
 #[no_mangle]
 pub extern "C" fn bn_liquid_fill_depths(world: *const BnWorld, out: *mut f32, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1740,6 +2447,8 @@ fn liquid_workers() {
         let _ = std::thread::Builder::new()
             .name("bn-liquid-atlas".to_string())
             .spawn(|| {
+                let _src = mem_count::in_tag(mem_count::T_ATLAS);
+
                 let mut chain: Option<(String, benilla_formats::Chain)> = None;
                 loop {
                     let job = {
@@ -1760,6 +2469,8 @@ fn liquid_workers() {
                         continue;
                     };
                     if chain.as_ref().map_or(true, |(d, _)| d != &dir) {
+                        let _src = mem_count::in_tag(mem_count::T_CHAIN);
+
                         chain = benilla_formats::Chain::open(Path::new(&dir))
                             .ok()
                             .map(|c| (dir, c));
@@ -1769,6 +2480,7 @@ fn liquid_workers() {
                         .and_then(|(_, c)| build_liquid_atlas(c, kind));
                     if let Ok(mut cache) = liquid_atlas_cache().lock() {
                         cache.insert(kind, built.map(Arc::new));
+                        mem_count::watch("atlas");
                     }
                     if let Ok(mut p) = liquid_pending().lock() {
                         p.remove(&kind);
@@ -1785,6 +2497,7 @@ fn liquid_workers() {
 /// 1 or 2 instead.
 #[no_mangle]
 pub extern "C" fn bn_liquid_atlas_request(world: *const BnWorld, kind: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || LIQUID_FRAME_SETS.get(kind as usize).is_none() {
         return 2;
     }
@@ -1816,6 +2529,7 @@ pub extern "C" fn bn_liquid_atlas_request(world: *const BnWorld, kind: u32) -> u
 /// Returns 1 on success.
 #[no_mangle]
 pub extern "C" fn bn_liquid_frame_info(world: *mut BnWorld, kind: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1873,6 +2587,7 @@ pub extern "C" fn bn_liquid_frame_atlas(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1937,6 +2652,7 @@ pub extern "C" fn bn_liquid_frame_atlas(
 #[no_mangle]
 
 pub extern "C" fn bn_terrain_chunk_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -1951,6 +2667,7 @@ pub extern "C" fn bn_terrain_chunk_count(world: *const BnWorld) -> u32 {
 #[no_mangle]
 
 pub extern "C" fn bn_terrain_chunk_range(world: *const BnWorld, i: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -1987,6 +2704,7 @@ pub extern "C" fn bn_terrain_chunk_texture(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || buf.is_null() || cap == 0 {
         return 0;
     }
@@ -2013,6 +2731,7 @@ pub extern "C" fn bn_terrain_chunk_texture(
 /// Chunk `i` MCLY layer count (0..4; 0 when no tile/chunk).
 #[no_mangle]
 pub extern "C" fn bn_terrain_chunk_layer_count(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -2033,6 +2752,7 @@ pub extern "C" fn bn_terrain_chunk_layer(
     buf: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || buf.is_null() || cap == 0 {
         return 0;
     }
@@ -2071,6 +2791,7 @@ pub extern "C" fn bn_terrain_chunk_alpha(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -2122,6 +2843,7 @@ pub extern "C" fn bn_terrain_chunk_alpha(
 #[no_mangle]
 
 pub extern "C" fn bn_terrain_height_at(world: *const BnWorld, x: f32, y: f32) -> f32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0.0;
     }
@@ -2298,6 +3020,8 @@ fn build_wmo_flat_q(
     model_path: &str,
     chain: Option<&benilla_formats::Chain>,
 ) -> WmoFlat {
+    let _src = mem_count::in_tag(mem_count::T_WFLAT);
+
     let mut out = WmoFlat {
         verts: Vec::new(),
         colors: Vec::new(),
@@ -2485,8 +3209,10 @@ fn wmo_liquid_lookup(key: &str) -> Option<Arc<Vec<benilla_formats::LiquidMesh>>>
 }
 
 fn wmo_liquid_store(key: &str, meshes: Arc<Vec<benilla_formats::LiquidMesh>>) {
+    let _src = mem_count::in_tag(mem_count::T_LIQ);
     if let Ok(mut cache) = wmo_liquid_cache().lock() {
         cache.insert(key.to_string(), meshes);
+        mem_count::watch("wmo_liq");
     }
 }
 
@@ -2612,6 +3338,9 @@ enum WmoJob {
         position: [f32; 3],
         rotation: [f32; 3],
         center: (f32, f32),
+        /// MODF `nameSet`: the placement's `WMOAreaTable` name set, which the zone text's indoor
+        /// arm keys a room's rows by.
+        name_set: u16,
     },
 }
 
@@ -2652,6 +3381,7 @@ fn wmo_groups_lookup(key: &str) -> Option<Arc<Vec<u16>>> {
 fn wmo_groups_store(key: &str, groups: Vec<u16>) {
     if let Ok(mut cache) = wmo_groups().lock() {
         cache.insert(key.to_string(), Arc::new(groups));
+        mem_count::watch("wmo_grp");
     }
 }
 
@@ -2661,6 +3391,8 @@ fn load_wmo_grouped(
     chain: &mut benilla_formats::Chain,
     raw_path: &str,
 ) -> Option<(Vec<benilla_formats::RenderSubmesh>, Vec<u16>)> {
+    let _src = mem_count::in_tag(mem_count::T_WMO);
+
     let root_path = raw_path.to_ascii_lowercase();
     let bytes = chain.read_file(&root_path).ok()?;
     let root = benilla_formats::parse_wmo_root(&bytes).ok()?;
@@ -2857,6 +3589,8 @@ fn wmo_worker() {
         let _ = std::thread::Builder::new()
             .name("bn-wmo".to_string())
             .spawn(|| {
+                let _src = mem_count::in_tag(mem_count::T_WMO);
+
                 let mut chain: Option<(String, benilla_formats::Chain)> = None;
 
                 loop {
@@ -2887,6 +3621,8 @@ fn wmo_worker() {
                     };
 
                     if chain.as_ref().map_or(true, |(d, _)| d != &dir) {
+                        let _src = mem_count::in_tag(mem_count::T_CHAIN);
+
                         chain = benilla_formats::Chain::open(Path::new(&dir))
                             .ok()
                             .map(|c| (dir, c));
@@ -2907,6 +3643,7 @@ fn wmo_worker() {
                             }
                             if let Ok(mut cache) = wmo_cache().lock() {
                                 cache.insert(key, WmoEntry { ready: true, subs });
+                                mem_count::watch("wmo_mod");
                             }
                         }
 
@@ -2918,6 +3655,7 @@ fn wmo_worker() {
                             position,
                             rotation,
                             center,
+                            name_set,
                             ..
                         } => {
                             if chain.is_none() {
@@ -2998,7 +3736,14 @@ fn wmo_worker() {
                             wmo_sphere_store(uid, flat.as_deref());
 
                             if let Some(f) = flat.as_deref() {
-                                exterior::register_wmo(uid, &key, position, rotation, f.aabb);
+                                exterior::register_wmo(
+                                    uid,
+                                    &key,
+                                    position,
+                                    rotation,
+                                    f.aabb,
+                                    u32::from(name_set),
+                                );
                             }
 
                             wmo_flat_store(&path, i, flat);
@@ -3016,6 +3761,7 @@ fn wmo_worker() {
 
 #[no_mangle]
 pub extern "C" fn bn_wmo_prefetch_tile(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -3080,6 +3826,7 @@ pub extern "C" fn bn_wmo_prefetch_tile(world: *const BnWorld) -> u32 {
                 position: inst.position,
                 rotation: inst.rotation,
                 center: tile.center,
+                name_set: inst.name_set,
             });
         }
 
@@ -3107,6 +3854,7 @@ pub extern "C" fn bn_wmo_prefetch_tile(world: *const BnWorld) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn bn_wmo_release_tile(world: *const BnWorld) {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return;
     }
@@ -3121,6 +3869,7 @@ pub extern "C" fn bn_wmo_release_tile(world: *const BnWorld) {
 /// 1 while instance `i` of the loaded tile is still being baked by the worker.
 #[no_mangle]
 pub extern "C" fn bn_wmo_instance_pending(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -3139,6 +3888,7 @@ pub extern "C" fn bn_wmo_instance_pending(world: *const BnWorld, i: u32) -> u32 
 /// MODF WMO instances in the loaded tile (0 when no tile).
 #[no_mangle]
 pub extern "C" fn bn_wmo_instance_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -3151,6 +3901,7 @@ pub extern "C" fn bn_wmo_instance_count(world: *const BnWorld) -> u32 {
 /// uid; the client dedups by it, and so does the host.
 #[no_mangle]
 pub extern "C" fn bn_wmo_unique_id(world: *const BnWorld, i: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -3174,6 +3925,8 @@ pub extern "C" fn bn_wmo_unique_id(world: *const BnWorld, i: u32, out: *mut u32)
 /// success (UE iterates `[0, n)`), 0 on a miss or load failure.
 #[no_mangle]
 pub extern "C" fn bn_wmo_instance_load(world: *mut BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_WLOAD);
+    mem_count::watch("wmo_load");
     if world.is_null() {
         return 0;
     }
@@ -3182,7 +3935,7 @@ pub extern "C" fn bn_wmo_instance_load(world: *mut BnWorld, i: u32) -> u32 {
     if let Some(f) = w.wmo_flats.get(&i) {
         return f.subs.len() as u32;
     }
-    let Some((model_path, pos, rot, center, uid)) = w.tile.as_ref().and_then(|t| {
+    let Some((model_path, pos, rot, center, uid, name_set)) = w.tile.as_ref().and_then(|t| {
         t.wmos.get(i as usize).map(|inst| {
             (
                 inst.model.clone(),
@@ -3190,6 +3943,7 @@ pub extern "C" fn bn_wmo_instance_load(world: *mut BnWorld, i: u32) -> u32 {
                 inst.rotation,
                 t.center,
                 inst.unique_id,
+                u32::from(inst.name_set),
             )
         })
     }) else {
@@ -3204,6 +3958,8 @@ pub extern "C" fn bn_wmo_instance_load(world: *mut BnWorld, i: u32) -> u32 {
             let n = flat.subs.len() as u32;
 
             w.wmo_flats.insert(i, flat);
+
+            mem_count::watch("wmo_flat");
 
             append_wmo_liquids(w, &model_path, pos, rot, center);
 
@@ -3250,8 +4006,9 @@ pub extern "C" fn bn_wmo_instance_load(world: *mut BnWorld, i: u32) -> u32 {
         let nav = w.chain.as_mut().and_then(|c| exterior::load_nav(c, &key));
         exterior::store_nav(&key, nav);
     }
-    exterior::register_wmo(uid, &key, pos, rot, flat.aabb);
+    exterior::register_wmo(uid, &key, pos, rot, flat.aabb, name_set);
     w.wmo_flats.insert(i, Arc::new(flat));
+    mem_count::watch("wmo_flat");
     // MLIQ (Stormwind canals): place the model's group liquids beside the ADT
     // MCLQ so the host's liquid pass picks them up unchanged. The cache above
     // early-returns, so each instance appends exactly once per tile rebuild
@@ -3266,6 +4023,7 @@ pub extern "C" fn bn_wmo_instance_load(world: *mut BnWorld, i: u32) -> u32 {
 /// tile draws it, deterministically, instead of racing for the claim.
 #[no_mangle]
 pub extern "C" fn bn_wmo_instance_position(world: *const BnWorld, i: u32, out: *mut f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -3289,12 +4047,14 @@ pub extern "C" fn bn_wmo_instance_position(world: *const BnWorld, i: u32, out: *
 /// Baked vertex count of instance `i` (0 before load).
 #[no_mangle]
 pub extern "C" fn bn_wmo_instance_vertex_count(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     wmo_flat(world, i).map_or(0, |f| f.verts.len() as u32)
 }
 
 /// Baked triangle-index count of instance `i` (0 before load).
 #[no_mangle]
 pub extern "C" fn bn_wmo_instance_index_count(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     wmo_flat(world, i).map_or(0, |f| f.idx.len() as u32)
 }
 
@@ -3306,6 +4066,7 @@ pub extern "C" fn bn_wmo_instance_fill_vertices(
     out: *mut BnVertex,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -3327,6 +4088,7 @@ pub extern "C" fn bn_wmo_instance_fill_triangles(
     out: *mut BnTriangle,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -3366,6 +4128,7 @@ pub extern "C" fn bn_wmo_instance_fill_vertices_range(
     out: *mut BnVertex,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -3393,6 +4156,7 @@ pub extern "C" fn bn_wmo_instance_fill_triangles_range(
     out: *mut BnTriangle,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -3440,6 +4204,7 @@ pub extern "C" fn bn_wmo_instance_submesh(
     j: u32,
     out: *mut u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -3470,6 +4235,7 @@ pub extern "C" fn bn_wmo_instance_fill_colors_range(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() || cap == 0 {
         return 0;
     }
@@ -3501,6 +4267,7 @@ pub extern "C" fn bn_wmo_instance_texture(
     buf: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -3532,6 +4299,7 @@ pub extern "C" fn bn_wmo_drawable(
     farclip: f32,
     out: *mut u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if eye.is_null() || fwd.is_null() || out.is_null() {
         return 0;
     }
@@ -3566,6 +4334,7 @@ pub extern "C" fn bn_doodad_drawable(
     farclip: f32,
     out: *mut u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if eye.is_null() || fwd.is_null() || out.is_null() {
         return 0;
     }
@@ -3599,6 +4368,7 @@ pub extern "C" fn bn_wmo_instance_blend(
     j: u32,
     out: *mut u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -3690,6 +4460,7 @@ fn doodad_mesh_insert(
         }
         cache.order.push_back(key);
         cache.weight += weight;
+        mem_count::watch("doodad");
         while cache.weight > DOODAD_MESH_CACHE_BYTES && cache.order.len() > 1 {
             let Some(victim) = cache.order.pop_front() else {
                 break;
@@ -3923,6 +4694,7 @@ fn parent_dir_of(path: &str) -> String {
 /// WMO-internal doodads (0 when no tile).
 #[no_mangle]
 pub extern "C" fn bn_doodad_count(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 0;
     }
@@ -3947,6 +4719,7 @@ fn doodad_model_for(w: &BnWorld, i: u32) -> Option<&str> {
 /// publishes the tile, so the first frame or two can legitimately answer 0.
 #[no_mangle]
 pub extern "C" fn bn_doodad_model_ready(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() {
         return 2;
     }
@@ -3976,6 +4749,7 @@ fn wmo_doodad_at(w: &BnWorld, i: u32) -> Option<&WmoDoodadInst> {
 /// light, so a roof hole or the sun cannot relight them.
 #[no_mangle]
 pub extern "C" fn bn_doodad_interior_light(world: *const BnWorld, i: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -4078,6 +4852,7 @@ pub extern "C" fn bn_wmo_interior_light(
     z: f32,
     out: *mut u8,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -4153,6 +4928,7 @@ pub extern "C" fn bn_wmo_interior_stats(
     z: f32,
     out: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -4212,6 +4988,8 @@ fn doodad_flat<'a>(world: *const BnWorld, i: u32) -> Option<&'a WmoFlat> {
 /// 0 on a miss or load failure.
 #[no_mangle]
 pub extern "C" fn bn_doodad_load(world: *mut BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_DLOAD);
+    mem_count::watch("doodad_load");
     if world.is_null() {
         return 0;
     }
@@ -4293,18 +5071,21 @@ pub extern "C" fn bn_doodad_load(world: *mut BnWorld, i: u32) -> u32 {
     }
     let n = flat.subs.len() as u32;
     w.doodad_flats.insert(i, flat);
+    mem_count::watch("doodad_flat");
     n
 }
 
 /// Baked vertex count of doodad `i` (0 before load).
 #[no_mangle]
 pub extern "C" fn bn_doodad_vertex_count(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     doodad_flat(world, i).map_or(0, |f| f.verts.len() as u32)
 }
 
 /// Baked triangle-index count of doodad `i` (0 before load).
 #[no_mangle]
 pub extern "C" fn bn_doodad_index_count(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     doodad_flat(world, i).map_or(0, |f| f.idx.len() as u32)
 }
 
@@ -4316,6 +5097,7 @@ pub extern "C" fn bn_doodad_fill_vertices(
     out: *mut BnVertex,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -4337,6 +5119,7 @@ pub extern "C" fn bn_doodad_fill_triangles(
     out: *mut BnTriangle,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -4367,6 +5150,7 @@ pub extern "C" fn bn_doodad_fill_triangles(
 /// Submesh `j` of doodad `i`: writes {vtx0, vtx_n, idx0, idx_n}. Returns 1 on success.
 #[no_mangle]
 pub extern "C" fn bn_doodad_submesh(world: *const BnWorld, i: u32, j: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -4391,6 +5175,7 @@ pub extern "C" fn bn_doodad_texture(
     buf: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -4416,6 +5201,7 @@ pub extern "C" fn bn_doodad_model_path(
     buf: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || buf.is_null() || cap == 0 {
         return 0;
     }
@@ -4457,6 +5243,7 @@ pub extern "C" fn bn_doodad_model_path(
 /// uid; the client dedups by it, and so does the host.
 #[no_mangle]
 pub extern "C" fn bn_doodad_unique_id(world: *const BnWorld, i: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -4510,6 +5297,7 @@ pub extern "C" fn bn_doodad_mat_anim(
     elapsed: f64,
     out: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -4571,6 +5359,7 @@ pub extern "C" fn bn_doodad_mat_anim(
 /// when the doodad is not loaded / has no such submesh.
 #[no_mangle]
 pub extern "C" fn bn_doodad_blend(world: *const BnWorld, i: u32, j: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -4604,6 +5393,7 @@ pub extern "C" fn bn_doodad_blend(world: *const BnWorld, i: u32, j: u32, out: *m
 /// such submesh.
 #[no_mangle]
 pub extern "C" fn bn_doodad_wrap(world: *const BnWorld, i: u32, j: u32, out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -5156,6 +5946,8 @@ fn m2_cache() -> &'static Mutex<M2Cache> {
 
 /// The parsed `path` from the chain, reading it only once per install.
 fn m2_cached(archives: &[Archive], path: &str) -> Option<Arc<M2Cached>> {
+    let _src = mem_count::in_tag(mem_count::T_M2);
+
     let key = path.to_ascii_lowercase();
     if let Ok(mut cache) = m2_cache().lock() {
         if let Some(e) = cache.entries.get(&key).cloned() {
@@ -5192,6 +5984,7 @@ fn m2_cached(archives: &[Archive], path: &str) -> Option<Arc<M2Cached>> {
         }
         cache.order.push_back(key);
         cache.bytes += entry.bytes.len();
+        mem_count::watch("m2");
         while cache.bytes > M2_CACHE_BYTES && cache.order.len() > 1 {
             let Some(victim) = cache.order.pop_front() else {
                 break;
@@ -5264,6 +6057,8 @@ fn model_workers() {
             let _ = std::thread::Builder::new()
                 .name(format!("bn-m2-{i}"))
                 .spawn(|| {
+                    let _src = mem_count::in_tag(mem_count::T_M2);
+
                     // Each worker reads from its own archive list.
                     let mut archives: Option<(String, Vec<Archive>)> = None;
 
@@ -5293,6 +6088,8 @@ fn model_workers() {
                         };
 
                         if archives.as_ref().map_or(true, |(d, _)| d != &dir) {
+                            let _src = mem_count::in_tag(mem_count::T_CHAIN);
+
                             archives = Some((dir.clone(), open_archives(Path::new(&dir))));
                         }
 
@@ -5320,6 +6117,8 @@ fn model_workers() {
 #[no_mangle]
 
 pub extern "C" fn bn_model_request(world: *const BnWorld, internal_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || internal_path.is_null() {
         return 2;
     }
@@ -5403,6 +6202,7 @@ pub extern "C" fn bn_model_fill(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out_vertices.is_null() || out_triangles.is_null()
     {
         return 0;
@@ -5548,6 +6348,7 @@ pub extern "C" fn bn_model_vertex_tint(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() {
         return 0;
     }
@@ -5615,6 +6416,8 @@ pub extern "C" fn bn_model_vertex_tint(
 #[no_mangle]
 
 pub extern "C" fn bn_model_terrain_tilt(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -5639,6 +6442,8 @@ pub extern "C" fn bn_model_terrain_tilt(world: *const BnWorld, model_path: *cons
 #[no_mangle]
 
 pub extern "C" fn bn_model_vertex_count(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -5663,6 +6468,8 @@ pub extern "C" fn bn_model_vertex_count(world: *const BnWorld, model_path: *cons
 #[no_mangle]
 
 pub extern "C" fn bn_model_triangle_count(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -5704,6 +6511,8 @@ pub extern "C" fn bn_model_triangle_count(world: *const BnWorld, model_path: *co
 #[no_mangle]
 
 pub extern "C" fn bn_model_texture_count(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -5725,6 +6534,128 @@ pub extern "C" fn bn_model_texture_count(world: *const BnWorld, model_path: *con
     m2_texture_count(cached.bytes.as_slice())
 }
 
+/// CreatureDisplayInfo variation index for an M2 texture slot.
+/// `Monster1/2/3` are variation 0/1/2; `u32::MAX` keeps the embedded filename.
+#[no_mangle]
+pub extern "C" fn bn_model_texture_skin_slot(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    idx: u32,
+) -> u32 {
+    if world.is_null() || model_path.is_null() {
+        return u32::MAX;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return u32::MAX;
+    };
+    let w = unsafe { &*world };
+    let Some(cached) = m2_cached(&w.archives, p) else {
+        return u32::MAX;
+    };
+    let Some((_, ofs)) = m2_texture_array(cached.bytes.as_slice()) else {
+        return u32::MAX;
+    };
+    let rec = ofs as usize + idx as usize * 0x10;
+    rd_u32(cached.bytes.as_slice(), rec)
+        .and_then(|t| t.checked_sub(11))
+        .filter(|&slot| slot < 3)
+        .map_or(u32::MAX, |slot| slot as u32)
+}
+
+/// One byte per triangle, in the exact order `bn_model_fill` emits: `1` where the batch's
+/// texcoords are GENERATED, not authored. The client's gate `0x70b8bd` reads the batch's
+/// [`benilla_m2::M2Model::stage_is_env_mapped`] entry (`texture_unit_lookup`, above 2 or missing)
+/// and binds the sphere map of the view-space reflection there (`0x70b8d0`,
+/// `R = P - 2(P·N)N`, `uv = R.xy·0.5 + 0.5`) - the sheen layer of a polished weapon or plate.
+/// The host has no second UV set, so it gives those batches a material that computes the
+/// coordinate itself. Returns the number of triangles written, `0` on a non-M2 miss.
+#[no_mangle]
+pub extern "C" fn bn_model_env_map(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    out: *mut u8,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    if world.is_null() || model_path.is_null() || out.is_null() || cap == 0 {
+        return 0;
+    }
+    let p = match cstr_to_str(model_path) {
+        Some(s) => s,
+        None => return 0,
+    };
+    // SAFETY: valid handle.
+    let w = unsafe { &*world };
+    let Some(cached) = m2_cached(&w.archives, p) else {
+        return 0;
+    };
+    let model = cached.format.model();
+    let Some(skin) = cached.skin.as_ref() else {
+        return 0;
+    };
+    let emit = m2_emit_tris(model, skin);
+    let batches = skin.batches();
+    let n = emit.len().min(cap as usize);
+    for (i, t) in emit.iter().take(n).enumerate() {
+        let Some(b) = batches.get(t.batch as usize) else {
+            continue;
+        };
+        unsafe {
+            *out.add(i) = u8::from(model.stage_is_env_mapped(b, 0));
+        }
+    }
+    n as u32
+}
+
+/// One byte per triangle, in the same order as [`bn_model_env_map`]: `1` where the batch's
+/// material carries M2 render flag `0x01`, which the reference draws at **full texture
+/// brightness** (`0x70c190`, benilla's `m2_batches` `emissive`) - lamp glass, glow cards and the
+/// login backdrop's sky. These batches take no scene light at all, so a host that shades them
+/// with its own lights renders them far darker than the client does.
+/// Returns the number of triangles written, `0` on a non-M2 miss.
+#[no_mangle]
+pub extern "C" fn bn_model_unlit(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    out: *mut u8,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    if world.is_null() || model_path.is_null() || out.is_null() || cap == 0 {
+        return 0;
+    }
+    let p = match cstr_to_str(model_path) {
+        Some(s) => s,
+        None => return 0,
+    };
+    // SAFETY: valid handle.
+    let w = unsafe { &*world };
+    let Some(cached) = m2_cached(&w.archives, p) else {
+        return 0;
+    };
+    let model = cached.format.model();
+    let Some(skin) = cached.skin.as_ref() else {
+        return 0;
+    };
+    let emit = m2_emit_tris(model, skin);
+    let batches = skin.batches();
+    let n = emit.len().min(cap as usize);
+    for (i, t) in emit.iter().take(n).enumerate() {
+        let Some(b) = batches.get(t.batch as usize) else {
+            continue;
+        };
+        let unlit = model
+            .materials
+            .get(b.material_index as usize)
+            .is_some_and(|m| m.flags.bits() & 0x01 != 0);
+        // SAFETY: out has room for cap bytes.
+        unsafe {
+            *out.add(i) = u8::from(unlit);
+        }
+    }
+    n as u32
+}
+
 /// Write the embedded texture `idx`'s BLP filename (or `<index idx>`) into
 
 /// `out` (up to `cap` bytes including the NUL). Returns bytes written.
@@ -5742,6 +6673,7 @@ pub extern "C" fn bn_model_texture_name(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
@@ -5843,6 +6775,7 @@ pub extern "C" fn bn_model_attachment_count(
 
     model_path: *const c_char,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -5891,6 +6824,7 @@ pub extern "C" fn bn_model_attachment_info(
 
     out_pos: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null()
         || model_path.is_null()
         || out_id.is_null()
@@ -5987,6 +6921,7 @@ pub extern "C" fn bn_model_attach_pose(
 
     out: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     attach_pose_impl(
         world,
         model_path,
@@ -6026,6 +6961,7 @@ pub extern "C" fn bn_model_attach_pose_twist(
 
     out: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     attach_pose_impl(
         world,
         model_path,
@@ -6176,6 +7112,8 @@ fn attach_pose_impl(
 #[no_mangle]
 
 pub extern "C" fn bn_model_bone_count(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -6214,6 +7152,7 @@ pub extern "C" fn bn_model_bone_rest_position(
 
     out: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() {
         return 0;
     }
@@ -6253,6 +7192,112 @@ pub extern "C" fn bn_model_bone_rest_position(
     }
 
     0
+}
+
+/// The model's authored light rig (`LIGHT` chunk, `0x11c`/`0x120`).
+#[no_mangle]
+pub extern "C" fn bn_model_light_count(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
+    if world.is_null() || model_path.is_null() {
+        return 0;
+    }
+    let p = match cstr_to_str(model_path) {
+        Some(s) => s,
+        None => return 0,
+    };
+    // SAFETY: valid handle.
+    let w = unsafe { &*world };
+    m2_cached(&w.archives, p)
+        .map(|c| benilla_formats::parse_m2_lights(c.bytes.as_slice()).len() as u32)
+        .unwrap_or(0)
+}
+
+/// One authored light of the model, placed at its bone's rest pivot.
+///
+/// `0x718960` runs the record position through the bone matrix, so a light sits at its offset
+/// added to the bone's pivot; `0x71678a` and `0x716a67` store each colour as the record's colour
+/// times its intensity, which is the product the light object carries. Type 1 is a point light;
+/// any other type feeds the ambient and directional sums, never a positioned light (`0x71bc70`).
+///
+/// `out` takes 18 floats: type, visible, bone, position, ambient rgb, diffuse rgb, direction,
+/// attenuation start, attenuation end, spare. Position and direction are UE axes (Y-flipped);
+/// the colours are the authored products, unscaled.
+#[no_mangle]
+pub extern "C" fn bn_model_light_info(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    idx: u32,
+    out: *mut f32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    if world.is_null() || model_path.is_null() || out.is_null() {
+        return 0;
+    }
+    let p = match cstr_to_str(model_path) {
+        Some(s) => s,
+        None => return 0,
+    };
+    // SAFETY: valid handle.
+    let w = unsafe { &*world };
+    let Some(cached) = m2_cached(&w.archives, p) else {
+        return 0;
+    };
+    let bytes = cached.bytes.as_slice();
+    let Some(light) = benilla_formats::parse_m2_lights(bytes)
+        .get(idx as usize)
+        .copied()
+    else {
+        return 0;
+    };
+    let pivots = m2_bone_rest_positions(bytes).unwrap_or_default();
+    let pivot = pivots
+        .get(if light.bone < 0 {
+            0
+        } else {
+            light.bone as usize
+        })
+        .copied()
+        .unwrap_or([0.0; 3]);
+    let pos = [
+        pivot[0] + light.position[0],
+        pivot[1] + light.position[1],
+        pivot[2] + light.position[2],
+    ];
+    let amb = [
+        light.ambient_color[0] * light.ambient_intensity,
+        light.ambient_color[1] * light.ambient_intensity,
+        light.ambient_color[2] * light.ambient_intensity,
+    ];
+    let dif = [
+        light.diffuse_color[0] * light.diffuse_intensity,
+        light.diffuse_color[1] * light.diffuse_intensity,
+        light.diffuse_color[2] * light.diffuse_intensity,
+    ];
+    let (px, py, pz) = wow_vec_to_ue(pos[0], pos[1], pos[2]);
+    let (dx, dy, dz) = wow_vec_to_ue(light.bone_z[0], light.bone_z[1], light.bone_z[2]);
+    // SAFETY: `out` is at least 18 floats, checked by the caller's contract.
+    unsafe {
+        *out = light.light_type as f32;
+        *out.add(1) = if light.visibility_off { 0.0 } else { 1.0 };
+        *out.add(2) = light.bone as f32;
+        *out.add(3) = px;
+        *out.add(4) = py;
+        *out.add(5) = pz;
+        for (i, c) in amb.iter().enumerate() {
+            *out.add(6 + i) = *c;
+        }
+        for (i, c) in dif.iter().enumerate() {
+            *out.add(9 + i) = *c;
+        }
+        *out.add(12) = dx;
+        *out.add(13) = dy;
+        *out.add(14) = dz;
+        *out.add(15) = light.attenuation_start;
+        *out.add(16) = light.attenuation_end;
+        *out.add(17) = 0.0;
+    }
+    1
 }
 
 // ---- M2 skeletal animation (Phase 3) ----
@@ -7660,6 +8705,8 @@ fn m2_rig_cache() -> &'static Mutex<HashMap<String, Arc<M2Rig>>> {
 /// from the shared parsed-model cache, so a rig costs only the two side tables.
 
 fn m2_rig_cached(archives: &[Archive], path: &str) -> Option<Arc<M2Rig>> {
+    let _src = mem_count::in_tag(mem_count::T_RIG);
+
     let key = path.to_ascii_lowercase();
 
     {
@@ -7721,6 +8768,7 @@ pub extern "C" fn bn_model_skeleton_bone_count(
 
     model_path: *const c_char,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -7747,6 +8795,8 @@ pub extern "C" fn bn_model_skeleton_bone_count(
 #[no_mangle]
 
 pub extern "C" fn bn_model_anim_count(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -7783,6 +8833,7 @@ pub extern "C" fn bn_model_anim_time_range(
 
     out: *mut u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() {
         return 0;
     }
@@ -7837,6 +8888,7 @@ pub extern "C" fn bn_model_diag_walking_track(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() {
         return 0;
     }
@@ -7918,6 +8970,7 @@ pub extern "C" fn bn_model_diag_ranges(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() {
         return 0;
     }
@@ -7996,6 +9049,7 @@ pub extern "C" fn bn_model_skinned_positions(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     skinned_positions_impl(world, model_path, anim_idx, time_ms, (0.0, 0.0), out, cap)
 }
 
@@ -8020,6 +9074,7 @@ pub extern "C" fn bn_model_skinned_positions_twist(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     skinned_positions_impl(
         world,
         model_path,
@@ -8115,6 +9170,7 @@ pub extern "C" fn bn_model_skinned_positions_masked(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     skinned_positions_masked_impl(
         world,
         model_path,
@@ -8155,6 +9211,7 @@ pub extern "C" fn bn_model_skinned_positions_masked_twist(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     skinned_positions_masked_impl(
         world,
         model_path,
@@ -8319,6 +9376,8 @@ static TEX_STAT_HIT: AtomicU64 = AtomicU64::new(0);
 /// [queued, decoded by workers, decoded synchronously, cache hits].
 #[no_mangle]
 pub extern "C" fn bn_texture_stats(out4: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if out4.is_null() {
         return 0;
     }
@@ -8336,22 +9395,36 @@ pub extern "C" fn bn_texture_stats(out4: *mut u32) -> u32 {
     4
 }
 
-fn tex_insert(cache: &mut HashMap<String, TexEntry>, key: String, entry: TexEntry) {
+fn tex_insert(
+    cache: &mut HashMap<String, TexEntry>,
+    key: String,
+    entry: TexEntry,
+) -> Vec<TexEntry> {
     let old = cache.get(&key).map(|e| e.bytes()).unwrap_or(0);
-
     let add = entry.bytes();
+    let live = TEX_CACHE_BYTES.load(Ordering::Relaxed);
+    let without_old = live.saturating_sub(old);
+    let mut evicted = Vec::new();
 
-    // Replacing a pending/failed slot frees nothing, replacing a decoded one
-    // returns its bytes; either way the counter stays on the live total.
-    let prev = TEX_CACHE_BYTES.fetch_add(add, Ordering::Relaxed);
-
-    if prev.saturating_sub(old) + add > TEX_CACHE_BUDGET {
-        cache.retain(|_, e| e.status == TEX_PENDING);
-
+    if without_old.saturating_add(add) > TEX_CACHE_BUDGET {
+        cache.retain(|_, e| {
+            if e.status == TEX_PENDING {
+                true
+            } else {
+                evicted.push(std::mem::replace(e, tex_failed_entry()));
+                false
+            }
+        });
         TEX_CACHE_BYTES.store(add, Ordering::Relaxed);
+    } else {
+        TEX_CACHE_BYTES.store(without_old.saturating_add(add), Ordering::Relaxed);
     }
 
+    if let Some(previous) = cache.remove(&key) {
+        evicted.push(previous);
+    }
     cache.insert(key, entry);
+    evicted
 }
 
 fn tex_cache() -> &'static Mutex<HashMap<String, TexEntry>> {
@@ -8441,6 +9514,8 @@ fn read_texture_bytes_chain(chain: &mut benilla_formats::Chain, path: &str) -> O
 }
 
 fn decode_blp_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<(u32, u32, Vec<u8>)>)> {
+    let _src = mem_count::in_tag(mem_count::T_TEX);
+
     let chain = benilla_formats::blp_bytes_to_mip_chain(bytes).ok()?;
 
     let (width, height) = (chain.width, chain.height);
@@ -8464,7 +9539,15 @@ fn decode_blp_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<(u32, u32, Vec<u8>)>)
 /// Some(Some(tex)) = decoded, Some(None) = known miss, None = unknown or
 /// still pending (the caller decodes synchronously then).
 fn tex_lookup(key: &str) -> Option<Option<(u32, u32, Vec<u8>)>> {
+    let wait_started = std::time::Instant::now();
     let cache = tex_cache().lock().ok()?;
+    if wait_started.elapsed() >= std::time::Duration::from_millis(20) {
+        eprintln!(
+            "bn_tex: cache wait {:.1}ms path={}",
+            wait_started.elapsed().as_secs_f64() * 1000.0,
+            key
+        );
+    }
 
     match cache.get(key) {
         Some(e) if e.status == TEX_READY => {
@@ -8483,7 +9566,7 @@ fn tex_lookup_level(key: &str, level: u32) -> Option<Option<(u32, u32, Vec<u8>)>
     let cache = tex_cache().lock().ok()?;
 
     match cache.get(key) {
-        Some(e) if e.status == TEX_READY => Some(e.mips.get(level as usize).cloned()),
+        Some(e) if e.status == TEX_READY => e.mips.get(level as usize).map(|m| Some(m.clone())),
 
         Some(e) if e.status == TEX_FAILED => Some(None),
 
@@ -8492,15 +9575,17 @@ fn tex_lookup_level(key: &str, level: u32) -> Option<Option<(u32, u32, Vec<u8>)>
 }
 
 fn tex_store(key: &str, value: Option<(u32, u32, Vec<(u32, u32, Vec<u8>)>)>) {
-    if let Ok(mut cache) = tex_cache().lock() {
+    let evicted = {
+        let Ok(mut cache) = tex_cache().lock() else {
+            return;
+        };
         let entry = match value {
             Some((w, h, mips)) => tex_ready_entry(w, h, mips),
-
             None => tex_failed_entry(),
         };
-
-        tex_insert(&mut cache, key.to_string(), entry);
-    }
+        tex_insert(&mut cache, key.to_string(), entry)
+    };
+    drop(evicted);
 }
 
 fn decode_texture_sync(w: &BnWorld, path: &str) -> Option<(u32, u32, Vec<(u32, u32, Vec<u8>)>)> {
@@ -8509,8 +9594,46 @@ fn decode_texture_sync(w: &BnWorld, path: &str) -> Option<(u32, u32, Vec<(u32, u
     decode_blp_bytes(bytes.as_slice())
 }
 
+thread_local! {
+    /// The whole mip chain of the last synchronous decode on this thread. The
+    /// shared cache normally answers every level; this scratch keeps one import
+    /// coherent if a concurrent cache-budget reset lands between level asks.
+    static TEX_CHAIN_LAST: RefCell<Option<(String, Vec<(u32, u32, Vec<u8>)>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Record a synchronous decode in the shared cache and this thread's scratch.
+/// Worker-published chains stay in the shared cache and never need the scratch.
+fn tex_publish(key: &str, decoded: Option<(u32, u32, Vec<(u32, u32, Vec<u8>)>)>) {
+    match decoded {
+        Some((w, h, mips)) => {
+            tex_store(key, Some((w, h, mips.clone())));
+
+            TEX_CHAIN_LAST.with(|last| {
+                *last.borrow_mut() = Some((key.to_string(), mips));
+            });
+        }
+
+        None => tex_store(key, None),
+    }
+}
+
+/// One level of the scratch chain: `None` = the scratch is another texture,
+/// `Some(None)` = this file's chain has no such level, `Some(Some(_))` = it.
+fn tex_chain_level(key: &str, level: u32) -> Option<Option<(u32, u32, Vec<u8>)>> {
+    TEX_CHAIN_LAST.with(|last| {
+        last.borrow().as_ref().and_then(|(k, mips)| {
+            if k == key {
+                Some(mips.get(level as usize).cloned())
+            } else {
+                None
+            }
+        })
+    })
+}
+
 fn tex_decode_job(key: String, decoded: Option<(u32, u32, Vec<(u32, u32, Vec<u8>)>)>) {
-    if let Ok(mut cache) = tex_cache().lock() {
+    let evicted = if let Ok(mut cache) = tex_cache().lock() {
         // The synchronous path may have answered while this job waited.
         if cache.get(&key).is_some_and(|e| e.status != TEX_PENDING) {
             return;
@@ -8526,8 +9649,11 @@ fn tex_decode_job(key: String, decoded: Option<(u32, u32, Vec<(u32, u32, Vec<u8>
             None => tex_failed_entry(),
         };
 
-        tex_insert(&mut cache, key, entry);
-    }
+        tex_insert(&mut cache, key, entry)
+    } else {
+        Vec::new()
+    };
+    drop(evicted);
 }
 
 /// Start the decode workers once; they live as long as the process.
@@ -8544,6 +9670,8 @@ fn tex_workers() {
             let _ = std::thread::Builder::new()
                 .name(format!("bn-blp-{i}"))
                 .spawn(|| {
+                    let _src = mem_count::in_tag(mem_count::T_TEX);
+
                     // Each worker reads from its own chain: the game thread
                     // only names the file.
                     let mut chain: Option<(String, benilla_formats::Chain)> = None;
@@ -8574,6 +9702,8 @@ fn tex_workers() {
                         };
 
                         if chain.as_ref().map_or(true, |(d, _)| d != &dir) {
+                            let _src = mem_count::in_tag(mem_count::T_CHAIN);
+
                             chain = benilla_formats::Chain::open(Path::new(&dir))
                                 .ok()
                                 .map(|c| (dir, c));
@@ -8599,6 +9729,8 @@ fn tex_workers() {
 #[no_mangle]
 
 pub extern "C" fn bn_texture_request(world: *const BnWorld, internal_path: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+
     if world.is_null() || internal_path.is_null() {
         return 2;
     }
@@ -8685,6 +9817,7 @@ pub extern "C" fn bn_texture(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_TEX);
     if world.is_null()
         || internal_path.is_null()
         || out_rgba.is_null()
@@ -8721,13 +9854,21 @@ pub extern "C" fn bn_texture(
         None => {
             TEX_STAT_SYNC.fetch_add(1, Ordering::Relaxed);
 
+            let decode_started = std::time::Instant::now();
             let v = decode_texture_sync(w, p);
+            if decode_started.elapsed() >= std::time::Duration::from_millis(20) {
+                eprintln!(
+                    "bn_tex: sync decode {:.1}ms path={}",
+                    decode_started.elapsed().as_secs_f64() * 1000.0,
+                    p
+                );
+            }
 
             let level0 = v
                 .as_ref()
                 .and_then(|(_, _, mips)| mips.first().map(|m| (m.0, m.1, m.2.clone())));
 
-            tex_store(&key, v);
+            tex_publish(&key, v);
 
             match level0 {
                 Some(v) => v,
@@ -8777,6 +9918,7 @@ pub extern "C" fn bn_texture_mip(
 
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_TEX);
     if world.is_null()
         || internal_path.is_null()
         || out_rgba.is_null()
@@ -8801,23 +9943,31 @@ pub extern "C" fn bn_texture_mip(
 
         Some(None) => return 0,
 
-        None => {
-            let Some((width, height, mips)) = decode_texture_sync(w, p) else {
-                tex_store(&key, None);
+        // A budget reset between level asks can leave only this thread's
+        // synchronous scratch; answer it there before rereading the BLP.
+        None => match tex_chain_level(&key, level) {
+            Some(Some(level)) => level,
 
-                return 0;
-            };
+            Some(None) => return 0,
 
-            let out = mips.get(level as usize).cloned();
+            None => {
+                let Some((width, height, mips)) = decode_texture_sync(w, p) else {
+                    tex_store(&key, None);
 
-            tex_store(&key, Some((width, height, mips)));
+                    return 0;
+                };
 
-            match out {
-                Some(level) => level,
+                let out = mips.get(level as usize).cloned();
 
-                None => return 0,
+                tex_publish(&key, Some((width, height, mips)));
+
+                match out {
+                    Some(level) => level,
+
+                    None => return 0,
+                }
             }
-        }
+        },
     };
 
     let (width, height, rgba) = decoded;
@@ -8847,21 +9997,37 @@ pub extern "C" fn bn_texture_mip(
 // returns it as TSV text (phase 1: verify the data link in Rust; UE renders
 // in phase 2).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     /// The in-game UI session, created by `bn_ui_load`. mlua's Lua is `!Send`
     /// (no `send` feature), so the VM lives on the loading thread; the host
     /// drives load and dump from its one UI thread.
     static BN_UI: RefCell<Option<benilla_ui::script::UiScript>> = const { RefCell::new(None) };
+    /// The screen size the host last published through `bn_ui_set_screen_size`, kept across
+    /// sessions so a VM seated after it answers `GetScreenWidth` from the host's root.
+    static BN_UI_SCREEN: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
+}
+
+/// Seat the host's screen size into a fresh VM before its files load. The app takes the same seat
+/// from the Bevy window (`ui_script::seat_raster_seam_for_load`); this host has no window, so the
+/// size last published through [`bn_ui_set_screen_size`] stands in. Otherwise a fresh VM answers
+/// its 1024 x 768 default through the load, and stock `WorldMapFrame_OnLoad` sizes `BlackoutWorld`
+/// from it once (`WorldMapFrame.lua:19-28`) and never again, so the blackout stops short of the
+/// host's real root.
+fn seat_host_screen_size(script: &mut benilla_ui::script::UiScript) {
+    let (width, height) = BN_UI_SCREEN.get();
+    if width > 0.0 && height > 0.0 {
+        script.set_screen_size(width, height);
+    }
 }
 
 /// The dump's row builders: one `F` line per frame, one `R` line per region,
 /// tabs within any field squashed. Each frame is `pcall`ed so one bad widget
 /// never sinks the whole dump. WoW 1.12 runs Lua 5.0: no `#` length operator —
 /// `table.getn`/`table.insert` instead. `UI_DUMP_WALK_LUA` runs them over the
-/// whole frame list in one eval; the sliced API keeps `dump_one` around in
-/// `BN_DUMP_FRAME` and walks a few hundred frames per call.
+/// visible frame tree in one eval; the sliced API keeps `dump_one` around in
+/// `BN_DUMP_FRAME` and parks that tree's stack between calls.
 const UI_DUMP_DEFS_LUA: &str = r#"
     local function num(v)
         if v == nil then return "0" end
@@ -9070,19 +10236,17 @@ const UI_DUMP_DEFS_LUA: &str = r#"
     BN_DUMP_FRAME = dump_one
 "#;
 
-/// One full dump over every frame: the caller evals `UI_DUMP_DEFS_LUA` first.
+/// One full dump over the visible frame tree: the caller evals `UI_DUMP_DEFS_LUA` first.
 const UI_DUMP_WALK_LUA: &str = r#"
     local out = {}
+    local stack = {}
     local f = EnumerateFrames()
     while f do
-        -- Invisible frames emit nothing at all, not even the F row. Their
-        -- regions can never draw (the renderer gates on IsVisible), and the
-        -- per-row string building is the whole cost of the dump: walking all
-        -- frames is 4ms, dumping every row was 567ms at 3749 frames / 12482
-        -- regions (12ms skipping invisible frames; only ~58 frames are ever
-        -- visible). Creation order still holds for the rows that remain -
-        -- SortFrame only compares visible frames against each other - so the
-        -- paint order is unchanged.
+        if f:GetParent() == nil then table.insert(stack, f) end
+        f = EnumerateFrames(f)
+    end
+    while table.getn(stack) > 0 do
+        local f = table.remove(stack)
         if f:IsVisible() then
             local ok, lines = pcall(dump_one, f)
             if ok and type(lines) == "table" then
@@ -9090,8 +10254,11 @@ const UI_DUMP_WALK_LUA: &str = r#"
                     table.insert(out, lines[i])
                 end
             end
+            local children = {f:GetChildren()}
+            for i = table.getn(children), 1, -1 do
+                table.insert(stack, children[i])
+            end
         end
-        f = EnumerateFrames(f)
     end
     return table.concat(out, "\n")
 "#;
@@ -9105,6 +10272,8 @@ const UI_DUMP_WALK_LUA: &str = r#"
 /// at load end, or 0 on failure.
 #[no_mangle]
 pub extern "C" fn bn_ui_load(world: *mut BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if world.is_null() {
         return 0;
     }
@@ -9146,6 +10315,7 @@ pub extern "C" fn bn_ui_load(world: *mut BnWorld) -> u32 {
         // measurer every wrapped string is 0 tall and the stock frames stack
         // their rows on top of each other.
         script.set_text_measurer(Box::new(ui_font::VmMeasure));
+        seat_host_screen_size(&mut script);
         // The reference registers its whole console-var set before `UI_Init`
         // (`0x490018`) walks the toc, and `GetCVar` raises on a name the table
         // lacks (`0x842310`): `TextStatusBar.lua:47` reads `statusBarText` on
@@ -9230,6 +10400,12 @@ pub extern "C" fn bn_ui_load(world: *mut BnWorld) -> u32 {
             }
             Err(_) => failures.push("Interface\\FrameXML\\Bindings.xml: not found".into()),
         }
+        // Benilla's stock-Lua fixes, after the stock core and before `PLAYER_LOGIN`, so a host
+        // that drives the core loader itself still receives them; only the fixes file loads — the
+        // layer's own windows belong to the app host, not this one.
+        let fix_failures = benilla_app::load_benilla_ui_fixes(&script);
+        let fix_failure_count = fix_failures.len();
+        failures.extend(fix_failures);
         let frames = script.eval::<f64>("return GetNumFrames()").unwrap_or(0.0) as u32;
         // The load's last step is arming `PLAYER_LOGIN`;
         // `bn_ui_world_enter` spends it once the player is in the world.
@@ -9240,7 +10416,7 @@ pub extern "C" fn bn_ui_load(world: *mut BnWorld) -> u32 {
         BN_UI.with(|slot| *slot.borrow_mut() = Some(script));
         eprintln!(
             "bn_ui_load: {} toc rows, {addons} chain addons, {bindings_loaded} bindings, \
-             {} failures, {frames} frames",
+             {fix_failure_count} fix failures, {} failures, {frames} frames",
             rows,
             failures.len()
         );
@@ -9261,6 +10437,8 @@ pub extern "C" fn bn_ui_load(world: *mut BnWorld) -> u32 {
 /// 0 without one.
 #[no_mangle]
 pub extern "C" fn bn_ui_world_enter() -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         BN_UI.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -9356,6 +10534,8 @@ fn insert_after_frame_block(text: &str, frame: &str, row: &str) -> String {
 /// it.
 #[no_mangle]
 pub extern "C" fn bn_ui_dump(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9400,6 +10580,8 @@ pub extern "C" fn bn_ui_dump(buf: *mut c_char, cap: u32) -> u32 {
 /// here; `left/top/width/height` let it match an unnamed region too.
 #[no_mangle]
 pub extern "C" fn bn_ui_paint(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9463,6 +10645,8 @@ pub extern "C" fn bn_ui_paint(buf: *mut c_char, cap: u32) -> u32 {
 /// hover must let these through or a selected character row shows no selection at all.
 #[no_mangle]
 pub extern "C" fn bn_ui_highlight_locked(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9501,6 +10685,8 @@ pub extern "C" fn bn_ui_highlight_locked(buf: *mut c_char, cap: u32) -> u32 {
 /// names are the dump's own columns.
 #[no_mangle]
 pub extern "C" fn bn_ui_geometry(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9555,6 +10741,93 @@ pub extern "C" fn bn_ui_geometry(buf: *mut c_char, cap: u32) -> u32 {
     n as u32
 }
 
+/// Every running cooldown indicator's paint, as TSV lines in painter order:
+/// `K \t owner \t alpha \t rim \t flash \t flashUv \t edgeUv`.
+///
+/// The 1.12 indicator is not a widget: `Cooldown.xml` declares `CooldownFrameTemplate` as a
+/// `<Model>` on `Interface\Cooldown\UI-Cooldown-Indicator.mdx`, and the stock `Cooldown.lua`
+/// scrubs its sequence 0 to `finished · 1000` ms and plays sequence 1 — the one-second flash —
+/// when the sweep ends. So the pane's own play head names the phase and the fraction, and
+/// [`cooldown_paint`] rebuilds the reference widget's numbers from it: `rim` is the dark wedge's
+/// rim in unit coordinates over the button's rect, clockwise from twelve o'clock, `flash` and
+/// `flashUv` the star's keyed alpha and spun corners. The rect is absent: the indicator shares its
+/// button's place, and the host already knows that region in its own space. The row is read every
+/// frame, so the sweep runs at the host's rate, not the dump's, and an ended timer stops listing.
+#[no_mangle]
+pub extern "C" fn bn_ui_cooldown(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
+    if buf.is_null() || cap == 0 {
+        return 0;
+    }
+    let Ok(text) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        BN_UI.with(|slot| {
+            let held = slot.borrow();
+            let s = held.as_ref()?;
+            let panes = s.visible_model_panes();
+            let mut out = String::new();
+            for q in s.extract() {
+                let benilla_ui::script::QuadContent::ModelPane {
+                    handle,
+                    model: Some(file),
+                    ..
+                } = &q.content
+                else {
+                    continue;
+                };
+                if !file
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("ui-cooldown-indicator.mdx"))
+                {
+                    continue;
+                }
+                let Some(play) = panes
+                    .iter()
+                    .find(|p| p.handle == *handle)
+                    .and_then(|p| p.play.as_ref())
+                else {
+                    continue;
+                };
+                let Some(r) = q.rect else { continue };
+                if r.right - r.left <= 0.0 || r.top - r.bottom <= 0.0 {
+                    continue;
+                }
+                let owner = s.target_owner_name(q.target)?;
+                let paint = cooldown_paint::paint_from_cursor(play.anim_id, play.cursor_ms);
+                let pairs = |pts: &[[f32; 2]]| {
+                    pts.iter()
+                        .map(|[x, y]| format!("{x:.4},{y:.4}"))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                };
+                let (flash_alpha, flash_uv) = paint.flash.map_or_else(
+                    || (String::new(), String::new()),
+                    |(a, uv)| (format!("{a:.3}"), pairs(&uv)),
+                );
+                out.push_str(&format!(
+                    "K\t{owner}\t{:.3}\t{}\t{flash_alpha}\t{flash_uv}\t\n",
+                    q.alpha,
+                    pairs(&paint.swipe),
+                ));
+            }
+            Some(out)
+        })
+    })) else {
+        return 0;
+    };
+    let Some(text) = text else {
+        return 0;
+    };
+    let n = (text.len() as u64).min(cap as u64 - 1) as usize;
+    // SAFETY: the caller passes a writable buffer of `cap` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buf as *mut u8, n);
+        *buf.add(n) = 0;
+    }
+    n as u32
+}
+
 /// The bag buttons' item-push cards, posed at this frame's play head, as TSV: one row per batch,
 /// `alpha \t texture \t triangles \t x y u v \t …` in root units (y up). Each triangle's three
 /// corners follow the file's index order, so a host paints them as textured triangles with the
@@ -9562,6 +10835,8 @@ pub extern "C" fn bn_ui_geometry(buf: *mut c_char, cap: u32) -> u32 {
 /// animation `ItemAnimTemplate` plays (`Interface\ItemAnimations\ForcedBackpackItem.mdx`).
 #[no_mangle]
 pub extern "C" fn bn_ui_model_cards(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9585,6 +10860,8 @@ pub extern "C" fn bn_ui_model_cards(buf: *mut c_char, cap: u32) -> u32 {
 /// `Interface\Minimap\MinimapArrow.blp`.
 #[no_mangle]
 pub extern "C" fn bn_ui_world_map_arrow(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9608,6 +10885,8 @@ pub extern "C" fn bn_ui_world_map_arrow(buf: *mut c_char, cap: u32) -> u32 {
 /// this row says which pane, what subject and where. `bn_ui_character_built` answers the build.
 #[no_mangle]
 pub extern "C" fn bn_ui_character_panes(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9654,6 +10933,8 @@ pub extern "C" fn bn_ui_character_panes(buf: *mut c_char, cap: u32) -> u32 {
 /// `character_copy_built` expects, so the pane stops reporting that build pending.
 #[no_mangle]
 pub extern "C" fn bn_ui_character_built(name: *const c_char, build: u64) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let Some(name) = cstr_to_str(name) else {
         return 0;
     };
@@ -9734,33 +11015,52 @@ fn ui_dump_apply_caret(text: &mut String) {
 
 // ---- Sliced UI dump ----
 //
-// The one-shot dump walks ~3700 frames and builds the ~60 visible ones' rows
-// in one Lua eval: 10-20 ms the host pays inside a single frame, which reads
-// as a periodic hitch. The sliced API parks the frame cursor and the row text
-// between calls, so the host walks a few hundred frames per tick and parses
-// once the scan is done.
+// The one-shot dump builds the visible tree's rows in one Lua eval. The sliced
+// API parks that tree's stack and the row text between calls, so the host only
+// visits a bounded number of visible frames per tick and parses once at the end.
 
 const UI_DUMP_STEP_LUA: &str = r#"
     local budget = __BUDGET__
     local out = {}
-    local f = BN_DUMP_CURSOR
+    local stack = BN_DUMP_STACK
     local n = 0
-    while f and n < budget do
-        if f:IsVisible() then
-            local ok, lines = pcall(BN_DUMP_FRAME, f)
-            if ok and type(lines) == "table" then
-                for i = 1, table.getn(lines) do
-                    table.insert(out, lines[i])
-                end
-            end
-        end
+    local dbg = nil
+    -- Roots first: every frame with no parent. A full-screen panel hides `UIParent`
+    -- (`UIParent.lua:852`), and the panel itself, the cinematic frame and the toplevel
+    -- dropdowns hang outside it, so rooting at `UIParent` alone loses the world map.
+    local root_budget = budget
+    if root_budget < 1024 then root_budget = 1024 end
+    local f = BN_DUMP_CURSOR
+    while f and n < root_budget do
+        if f:GetParent() == nil then table.insert(stack, f) end
         f = EnumerateFrames(f)
         n = n + 1
     end
     BN_DUMP_CURSOR = f
+    if f == nil then
+        while table.getn(stack) > 0 and n < budget do
+            local g = table.remove(stack)
+            if g:IsVisible() then
+                local ok, lines = pcall(BN_DUMP_FRAME, g)
+                if ok and type(lines) == "table" then
+                    for i = 1, table.getn(lines) do
+                        table.insert(out, lines[i])
+                    end
+                elseif not dbg then
+                    dbg = tostring(lines)
+                end
+                local children = {g:GetChildren()}
+                for i = table.getn(children), 1, -1 do
+                    table.insert(stack, children[i])
+                end
+                n = n + 1
+            end
+        end
+    end
+    BN_DUMP_STACK = stack
     local done = 0
-    if f == nil then done = 1 end
-    return table.concat(out, "\n"), done
+    if BN_DUMP_CURSOR == nil and table.getn(stack) == 0 then done = 1 end
+    return table.concat(out, "\n"), done, tostring(dbg or "")
 "#;
 
 struct UiDumpScan {
@@ -9769,6 +11069,8 @@ struct UiDumpScan {
     done: bool,
 
     failed: bool,
+
+    err: String,
 }
 
 thread_local! {
@@ -9776,17 +11078,21 @@ thread_local! {
 }
 
 /// Start a sliced dump: install the row builders in the VM and park the frame
-/// cursor at the first frame. 1 = scan started, 0 = no VM.
+/// cursor at the first frame; the step collects the parentless roots itself.
+/// 1 = scan started, 0 = no VM.
 #[no_mangle]
 pub extern "C" fn bn_ui_dump_begin() -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         BN_UI.with(|slot| -> bool {
             let held = slot.borrow();
 
             let Some(s) = held.as_ref() else { return false };
 
-            let chunk =
-                format!("{UI_DUMP_DEFS_LUA}\n    BN_DUMP_CURSOR = EnumerateFrames()\n    return 1");
+            let chunk = format!(
+                "{UI_DUMP_DEFS_LUA}\n    BN_DUMP_STACK = {{}}\n    BN_DUMP_CURSOR = EnumerateFrames()\n    return 1"
+            );
 
             match s.eval::<f64>(&chunk) {
                 Ok(v) => v != 0.0,
@@ -9805,17 +11111,20 @@ pub extern "C" fn bn_ui_dump_begin() -> u32 {
             text: String::new(),
             done: false,
             failed: false,
+            err: String::new(),
         });
     });
 
     u32::from(started)
 }
 
-/// Walk at most `frames` frames of the sliced dump, accumulating their rows
-/// for `bn_ui_dump_finish`. `*out_done` is 1 once the frame list is exhausted.
+/// Walk at most `frames` visible frames of the sliced dump, accumulating their rows
+/// for `bn_ui_dump_finish`. `*out_done` is 1 once the visible tree is exhausted.
 /// Returns 1 on success, 0 when there is no scan or the VM failed.
 #[no_mangle]
 pub extern "C" fn bn_ui_dump_step(frames: u32, out_done: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if out_done.is_null() {
         return 0;
     }
@@ -9843,17 +11152,21 @@ pub extern "C" fn bn_ui_dump_step(frames: u32, out_done: *mut u32) -> u32 {
         let chunk = UI_DUMP_STEP_LUA.replace("__BUDGET__", &frames.to_string());
 
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            BN_UI.with(|ui| -> Option<(String, f64)> {
+            BN_UI.with(|ui| -> Option<(String, f64, String)> {
                 let held = ui.borrow();
 
                 let s = held.as_ref()?;
 
-                s.eval::<(String, f64)>(&chunk).ok()
+                s.eval::<(String, f64, String)>(&chunk).ok()
             })
         }));
 
         match out {
-            Ok(Some((text, d))) => {
+            Ok(Some((text, d, err))) => {
+                if !err.is_empty() && scan.err.is_empty() {
+                    scan.err = err;
+                }
+
                 if !text.is_empty() {
                     if !scan.text.is_empty() {
                         scan.text.push('\n');
@@ -9892,6 +11205,8 @@ pub extern "C" fn bn_ui_dump_step(frames: u32, out_done: *mut u32) -> u32 {
 /// (NUL-terminated) and reset the scan. 0 bytes when the scan failed.
 #[no_mangle]
 pub extern "C" fn bn_ui_dump_finish(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9907,6 +11222,10 @@ pub extern "C" fn bn_ui_dump_finish(buf: *mut c_char, cap: u32) -> u32 {
     }
 
     let mut text = scan.text;
+
+    if text.is_empty() {
+        eprintln!("bn_ui_dump_finish: empty scan, err={}", scan.err);
+    }
 
     ui_dump_apply_caret(&mut text);
 
@@ -9928,6 +11247,8 @@ pub extern "C" fn bn_ui_dump_finish(buf: *mut c_char, cap: u32) -> u32 {
 /// Returns bytes written (0 = no session, unknown frame or no lines).
 #[no_mangle]
 pub extern "C" fn bn_ui_message_lines(frame: *const c_char, buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -9988,6 +11309,8 @@ pub extern "C" fn bn_ui_message_lines(frame: *const c_char, buf: *mut c_char, ca
 /// cursor carries nothing or no icon resolves.
 #[no_mangle]
 pub extern "C" fn bn_ui_cursor_icon(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -10031,6 +11354,7 @@ pub extern "C" fn bn_ui_cursor_icon(buf: *mut c_char, cap: u32) -> u32 {
 /// reference classifies the object under the cursor, not the selected unit.
 #[no_mangle]
 pub extern "C" fn bn_cursor_set_pick(guid: u64, shift_held: u32) {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cursor::set_inputs(|i| {
             i.pick = guid;
@@ -10046,6 +11370,7 @@ pub extern "C" fn bn_cursor_set_pick(guid: u64, shift_held: u32) {
 /// 0 with `buf` emptied when there is no UI session - the host keeps its own pointer there.
 #[no_mangle]
 pub extern "C" fn bn_cursor_stem(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -10085,6 +11410,7 @@ fn text_bitmap_common(
     text: *const c_char,
     offset: (f32, f32),
     wrapped: bool,
+    ellipsis: bool,
     gradient: Option<(f32, f32)>,
     out_rgba: *mut u8,
     cap: u32,
@@ -10095,6 +11421,8 @@ fn text_bitmap_common(
     out_pw: *mut f32,
     out_ph: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     // SAFETY: FFI contract — pointers are valid (or null) for the call's span.
     let Some(text_str) = cstr_to_str(text) else {
         return 0;
@@ -10111,9 +11439,15 @@ fn text_bitmap_common(
         };
         let face = font_str.unwrap_or(ui_font::DEFAULT_FONT);
         if wrapped {
-            ui_font::rasterize_wrapped_gradient(
-                chain, face, size_px, outline, text_str, offset.0, offset.1, gradient,
-            )
+            if ellipsis {
+                ui_font::rasterize_wrapped_ellipsis(
+                    chain, face, size_px, outline, text_str, offset.0, offset.1, gradient,
+                )
+            } else {
+                ui_font::rasterize_wrapped_gradient(
+                    chain, face, size_px, outline, text_str, offset.0, offset.1, gradient,
+                )
+            }
         } else {
             // The pre-wrap contract: hard lines only, rows advance by the em.
             ui_font::rasterize(chain, face, size_px, outline, text_str)
@@ -10171,6 +11505,7 @@ pub extern "C" fn bn_ui_text_bitmap(
     out_pw: *mut f32,
     out_ph: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
     text_bitmap_common(
         world,
         font_path,
@@ -10178,6 +11513,7 @@ pub extern "C" fn bn_ui_text_bitmap(
         outline,
         text,
         (0.0, 0.0),
+        false,
         false,
         None,
         out_rgba,
@@ -10216,6 +11552,7 @@ pub extern "C" fn bn_ui_text_bitmap_wrap(
     out_pw: *mut f32,
     out_ph: *mut f32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
     text_bitmap_common(
         world,
         font_path,
@@ -10223,6 +11560,56 @@ pub extern "C" fn bn_ui_text_bitmap_wrap(
         outline,
         text,
         (wrap_px, spacing_px),
+        true,
+        false,
+        if gradient_length > 0.0 {
+            Some((gradient_start, gradient_length))
+        } else {
+            None
+        },
+        out_rgba,
+        cap,
+        out_w,
+        out_h,
+        out_ox,
+        out_oy,
+        out_pw,
+        out_ph,
+    )
+}
+
+/// [`bn_ui_text_bitmap_wrap`] for a one-line box: a string that would wrap is
+/// cut at the last fitting character and ends in `"..."` instead of taking a
+/// second row. Same arguments and metrics as the wrap export.
+#[no_mangle]
+pub extern "C" fn bn_ui_text_bitmap_wrap_ellipsis(
+    world: *const BnWorld,
+    font_path: *const c_char,
+    size_px: f32,
+    outline: u32,
+    wrap_px: f32,
+    spacing_px: f32,
+    gradient_start: f32,
+    gradient_length: f32,
+    text: *const c_char,
+    out_rgba: *mut u8,
+    cap: u32,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_ox: *mut f32,
+    out_oy: *mut f32,
+    out_pw: *mut f32,
+    out_ph: *mut f32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+    text_bitmap_common(
+        world,
+        font_path,
+        size_px,
+        outline,
+        text,
+        (wrap_px, spacing_px),
+        true,
         true,
         if gradient_length > 0.0 {
             Some((gradient_start, gradient_length))
@@ -10577,9 +11964,17 @@ impl GlueHost for MenuHost {
                     failure_signals(net::status_failure(STATUS_REALM_LIST_FAILED))
                 }
             }
+            // `0x46b7e0` cancels a state-4 query to state 0, and the `CANCEL` dialog that query
+            // opened (`0x46b8d0`) is the only dialog it closes. Closing whatever is up is what
+            // made a disconnect silent: 1.12's `DISCONNECTED_FROM_SERVER` handler cancels the
+            // query after its own dialog is open, so the cancel dismissed the notice it brought.
             GlueCall::CancelRealmListQuery => {
-                set_dialog(None);
-                vec![GlueSignal::Close]
+                if BN_MENU.with(|m| m.borrow().dialog) == Some("CANCEL") {
+                    set_dialog(None);
+                    vec![GlueSignal::Close]
+                } else {
+                    vec![]
+                }
             }
             GlueCall::CancelLogon => {
                 let _ = net::menu_logout();
@@ -10669,6 +12064,10 @@ impl GlueHost for MenuHost {
                         STATUS_CHAR_LOGIN_LOCKED_FOR_TRANSFER,
                     ));
                 }
+                if flags & 0x0100_0000 != 0 {
+                    set_dialog(Some("OKAY"));
+                    return vec![open_key("OKAY", "CHAR_LOGIN_LOCKED_BY_BILLING")];
+                }
                 if flags & CHARACTER_FLAG_RENAME != 0 {
                     return vec![GlueSignal::ForceRename("CHAR_RENAME_DESCRIPTION")];
                 }
@@ -10704,6 +12103,8 @@ impl GlueHost for MenuHost {
 /// states apart).
 #[no_mangle]
 pub extern "C" fn bn_ui_load_glue(world: *const BnWorld) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if world.is_null() {
         return 0;
     }
@@ -10728,6 +12129,7 @@ pub extern "C" fn bn_ui_load_glue(world: *const BnWorld) -> u32 {
         script.set_locale(chain.locale().index());
         script.set_client_region(benilla_formats::client_region(chain) as i32);
         script.set_text_measurer(Box::new(ui_font::VmMeasure));
+        seat_host_screen_size(&mut script);
         // The engine registers every console var before either interface loads;
         // the glue screens read `gxResolution`, `readEULA` and `movieSubtitle`. The login dials the
         // `realmList` this VM answers, so the drive seeds it here too.
@@ -10882,7 +12284,10 @@ pub extern "C" fn bn_ui_load_glue(world: *const BnWorld) -> u32 {
 /// when the root changed (a layout reflow is due), 0 without a session.
 #[no_mangle]
 pub extern "C" fn bn_ui_set_screen_size(w: f32, h: f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     nameplates::set_root_units(w, h);
+    BN_UI_SCREEN.with(|screen| screen.set((w, h)));
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         BN_UI.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -10900,6 +12305,8 @@ pub extern "C" fn bn_ui_set_screen_size(w: f32, h: f32) -> u32 {
 /// rect ([`bn_ui_set_screen_size`]) is letterboxed inside. Returns 1.
 #[no_mangle]
 pub extern "C" fn bn_ui_set_viewport(w: f32, h: f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     nameplates::set_screen_px(w, h);
     1
 }
@@ -10910,6 +12317,8 @@ pub extern "C" fn bn_ui_set_viewport(w: f32, h: f32) -> u32 {
 /// that fits. Returns 1 when the measures were dropped.
 #[no_mangle]
 pub extern "C" fn bn_ui_set_seam(seam: f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let moved = seam > 0.0 && (ui_font::seam() - seam).abs() > 1e-4;
     ui_font::set_seam(seam);
     if !moved {
@@ -10936,6 +12345,7 @@ pub extern "C" fn bn_ui_set_seam(seam: f32) -> u32 {
 /// (`0x6da9b0`). Returns 3, or 0 before the UI (or a Minimap) exists.
 #[no_mangle]
 pub extern "C" fn bn_minimap_zoom(out: *mut u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -10954,6 +12364,45 @@ pub extern "C" fn bn_minimap_zoom(out: *mut u32) -> u32 {
         *out.add(2) = u32::from(is_inside);
     }
     3
+}
+
+/// The corpse's bearing and distance for the minimap: `out = [bearing rad, yards]`, the same
+/// convention as `bn_minimap_capital` (`atan2(dy, dx)` off the raw WoW axes, so it grows
+/// counterclockwise from north). This is static blip slot 2's question (`0x492010`), which the
+/// reference can only ask while a ghost holds a `MSG_CORPSE_QUERY` answer for this map. Returns 1
+/// with a marker to draw, 0 with nothing (alive, no answer, or the corpse lies on another map).
+#[no_mangle]
+pub extern "C" fn bn_minimap_corpse(out: *mut f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(mark) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !net::ui_self_fields().is_some_and(|f| f.player_is_ghost()) {
+            return None;
+        }
+        let corpse = net::ui_corpse()?;
+        let player = net::ui_player()?;
+        if u32::try_from(corpse.display_map).ok()? != player.map {
+            return None;
+        }
+        let (dx, dy) = (
+            corpse.position[0] - player.pos[0],
+            corpse.position[1] - player.pos[1],
+        );
+        Some((dy.atan2(dx), (dx * dx + dy * dy).sqrt()))
+    })) else {
+        return 0;
+    };
+    let Some((bearing, yards)) = mark else {
+        return 0;
+    };
+    // SAFETY: the caller passes two writable `f32`s.
+    unsafe {
+        *out = bearing;
+        *out.add(1) = yards;
+    }
+    1
 }
 
 /// The stock Options window's video rows, as the UE host applies them: the window
@@ -10990,6 +12439,7 @@ pub(crate) fn video_cvar(name: &str) -> Option<String> {
 /// a session exists.
 #[no_mangle]
 pub extern "C" fn bn_set_video_cvar(name: *const c_char, value: *const c_char) -> i32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if name.is_null() || value.is_null() {
         return 0;
     }
@@ -11054,6 +12504,7 @@ fn read_video_settings() -> BnVideoSettings {
 /// session, 0 before it exists); `out` always receives the parsed values.
 #[no_mangle]
 pub extern "C" fn bn_video_settings(out: *mut BnVideoSettings) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if out.is_null() {
         return 0;
     }
@@ -11139,6 +12590,7 @@ pub extern "C" fn bn_cvar_name(index: u32, out: *mut c_char, cap: u32) -> u32 {
 /// One CVar's value by name, case-insensitively as every client lookup is; 0 for an unknown name.
 #[no_mangle]
 pub extern "C" fn bn_cvar_get(name: *const c_char, out: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     let Some(name) = cvar_arg(name) else {
         return 0;
     };
@@ -11409,7 +12861,22 @@ fn sync_menu(script: &mut UiScript) {
         set_dialog(None);
         fire(script, vec![GlueSignal::Close]);
         match code {
-            0 => script.apply_glue_rename(guid, &name),
+            0 => {
+                let selected = script.glue_selected_guid();
+                script.apply_glue_rename(guid, &name);
+                if selected == Some(guid) {
+                    let flags = net::menu_roster()
+                        .into_iter()
+                        .find(|character| character.guid == guid)
+                        .map_or(0, |character| character.flags);
+                    let signals = MenuHost.call(GlueCall::EnterWorld {
+                        index: 0,
+                        guid,
+                        flags,
+                    });
+                    fire(script, signals);
+                }
+            }
             CHAR_CREATE_NAME_IN_USE => fire(
                 script,
                 vec![GlueSignal::ForceRename(
@@ -11449,6 +12916,8 @@ fn note_vm_error(line: impl std::fmt::Display) {
 /// closed), so the host can redraw that frame.
 #[no_mangle]
 pub extern "C" fn bn_ui_tick(elapsed: f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         BN_UI.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -11491,6 +12960,8 @@ pub extern "C" fn bn_ui_tick(elapsed: f32) -> u32 {
 /// walk. Returns 1 with a session, 0 without.
 #[no_mangle]
 pub extern "C" fn bn_ui_mouse_move(x: f32, y: f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         BN_UI.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -11544,6 +13015,7 @@ pub extern "C" fn bn_ui_mouse_button(
     down: u32,
     mods: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
     if button.is_null() {
         return 0;
     }
@@ -11625,6 +13097,8 @@ fn wheel_notches(lines: f32) -> i32 {
 /// Returns the notches run, 0 when a session is missing or none completed.
 #[no_mangle]
 pub extern "C" fn bn_ui_mouse_wheel(x: f32, y: f32, lines: f32, mods: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let notches = wheel_notches(lines);
     if notches == 0 {
         return 0;
@@ -11794,6 +13268,8 @@ fn focus_chat_box(script: &mut benilla_ui::script::UiScript) {
 /// / 2 box), 1/0 taken for a release, 0 with no session.
 #[no_mangle]
 pub extern "C" fn bn_ui_key(key: *const c_char, mods: u32, down: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if key.is_null() {
         return 0;
     }
@@ -11892,6 +13368,8 @@ pub extern "C" fn bn_ui_key(key: *const c_char, mods: u32, down: u32) -> u32 {
 /// would have, and the stock UI's movement axes go back to the host. Returns 1 with a session.
 #[no_mangle]
 pub extern "C" fn bn_ui_focus_lost() -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Releases run in latch order, before the feed's own clear, so a
         // command's `runOnUp` body fires exactly once.
@@ -11915,6 +13393,8 @@ pub extern "C" fn bn_ui_focus_lost() -> u32 {
 /// char walk with no box. Returns 1 if consumed, 0 otherwise (or no session).
 #[no_mangle]
 pub extern "C" fn bn_ui_char(text: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if text.is_null() {
         return 0;
     }
@@ -11937,6 +13417,8 @@ pub extern "C" fn bn_ui_char(text: *const c_char) -> u32 {
 /// time as the client's paste is. Returns 1 if consumed, 0 otherwise.
 #[no_mangle]
 pub extern "C" fn bn_ui_paste(text: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if text.is_null() {
         return 0;
     }
@@ -11960,6 +13442,8 @@ pub extern "C" fn bn_ui_paste(text: *const c_char) -> u32 {
 /// polls this to learn when the UI wants the game world up.
 #[no_mangle]
 pub extern "C" fn bn_ui_poll_event(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -11987,6 +13471,8 @@ pub extern "C" fn bn_ui_poll_event(buf: *mut c_char, cap: u32) -> u32 {
 /// result). For menu actions the host drives directly and for probes.
 #[no_mangle]
 pub extern "C" fn bn_ui_eval(code: *const c_char, buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if code.is_null() || buf.is_null() || cap == 0 {
         return 0;
     }
@@ -12055,6 +13541,7 @@ pub extern "C" fn bn_ui_push_gossip(
     opt_icons: *const *const c_char,
     n_opts: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         BN_UI.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -12120,6 +13607,7 @@ pub extern "C" fn bn_ui_push_quest(
     money: i32,
     can_complete: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         BN_UI.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -12141,23 +13629,41 @@ pub extern "C" fn bn_ui_push_quest(
                 2 => QuestPanel::Progress,
                 _ => QuestPanel::Reward,
             };
-            let title_s = cs(title);
-            let body_s = cs(body);
-            let objectives_s = cs(objectives);
+            // The wire text's `$` tokens expand client-side (`0x506f70`).
+            let title_s = crate::npc_text::substitute(&cs(title));
+            let body_s = crate::npc_text::substitute(&cs(body));
+            let objectives_s = crate::npc_text::substitute(&cs(objectives));
             // An all-empty push clears the open panel.
             if title_s.is_empty() && body_s.is_empty() && objectives_s.is_empty() {
+                crate::quest_log_vm::forget_reward();
                 script.set_quest(None);
                 return 1;
             }
+            // The reward panel's choice rows: SMSG_QUESTGIVER_OFFER_REWARD latched the
+            // same list the host read, so the stock QuestFrame draws n-of-N here
+            // instead of an empty reward area, and every choice still without a name
+            // asks the server for its template.
+            let choices = if p == QuestPanel::Reward {
+                ui_feed::with_catalogs(|cats| crate::quest_log_vm::reward_choices(Some(cats)))
+                    .unwrap_or_else(|| crate::quest_log_vm::reward_choices(None))
+            } else {
+                Vec::new()
+            };
             let state = QuestState {
                 panel: p,
                 title: title_s,
                 body: body_s,
                 objectives: objectives_s,
-                reward_money: money as u32,
+                reward_money: money.max(0) as u32,
+                choices,
                 completable: can_complete != 0,
                 ..QuestState::default()
             };
+            if p == QuestPanel::Reward {
+                crate::quest_log_vm::remember_reward(&state);
+            } else {
+                crate::quest_log_vm::forget_reward();
+            }
             script.set_quest(Some(state));
             let event = match p {
                 QuestPanel::Greeting => "QUEST_GREETING",
@@ -12178,6 +13684,7 @@ pub extern "C" fn bn_ui_push_quest(
 /// Returns 1 when a list was open.
 #[no_mangle]
 pub extern "C" fn bn_net_vendor_close() -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     let opened = net::ui_vendor().guid != 0;
     net::ui_vendor_closed();
     u32::from(opened)
@@ -12303,6 +13810,7 @@ pub extern "C" fn bn_model_portrait_camera(
     path: *const c_char,
     out: *mut BnModelCamera,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || path.is_null() || out.is_null() {
         return 0;
     }
@@ -12373,6 +13881,7 @@ pub extern "C" fn bn_model_pane_camera(
     path: *const c_char,
     out: *mut BnModelCamera,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
     if world.is_null() || path.is_null() || out.is_null() {
         return 0;
     }
@@ -12533,6 +14042,8 @@ struct StandLook {
 
 #[no_mangle]
 pub extern "C" fn bn_ui_booth(world: *const BnWorld, out: *mut BnBooth) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
     if out.is_null() {
         return 0;
     }
@@ -12820,8 +14331,9 @@ pub extern "C" fn bn_ui_booth(world: *const BnWorld, out: *mut BnBooth) -> u32 {
 
 /// The zone atmosphere at a WoW-space position (`x`/`y`/`z` in yards) on
 /// `map` (0 = Eastern Kingdoms, 1 = Kalimdor) at `time` half-minutes
-/// (1440 = noon), exactly as `LightCatalog::sample` resolves it for the
-/// client. Writes 26 floats:
+/// (1440 = noon), resolved as `LightCatalog::sample_blended` does: the colour table
+/// `0x6d2260` is the map's global record with every area sphere around the camera
+/// blended into it by its own falloff (`0x6d2d00`, `0x6d30e0`). Writes 26 floats:
 /// [0] fog end (yd), [1] fog start as a fraction of the end,
 /// [2..5] fog colour, [5..8] sun diffuse, [8..11] ambient,
 /// [11..26] the five sky-gradient stops, zenith to horizon.
@@ -12837,6 +14349,7 @@ pub extern "C" fn bn_light_sample(
     out: *mut f32,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_INST);
     const N: u32 = 26;
     if world.is_null() || out.is_null() || cap < N {
         return 0;
@@ -12853,7 +14366,14 @@ pub extern "C" fn bn_light_sample(
     let Some(cat) = w.lights.as_ref() else {
         return 0;
     };
-    let a = cat.sample(map, [x, y, z], time, false);
+    let a = cat.sample_blended(
+        map,
+        [x, y, z],
+        time,
+        false,
+        benilla_formats::Submersion::Dry,
+        false,
+    );
     let mut vals = [0.0f32; N as usize];
     vals[0] = a.fog_end;
     vals[1] = a.fog_start_frac;
@@ -12886,6 +14406,7 @@ pub extern "C" fn bn_light_sample_submerged(
     out: *mut f32,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_INST);
     const N: u32 = 26;
     if world.is_null() || out.is_null() || cap < N {
         return 0;
@@ -12934,6 +14455,7 @@ pub extern "C" fn bn_light_sample_submerged(
 /// `u32::MAX` until the server sends the clock, which the host renders as noon.
 #[no_mangle]
 pub extern "C" fn bn_world_time() -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     net::world_time_half_minutes().unwrap_or(u32::MAX)
 }
 
@@ -12949,6 +14471,7 @@ pub extern "C" fn bn_spell_info(
     out: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() || cap == 0 || spell_id == 0 {
         return 0;
     }
@@ -13009,6 +14532,7 @@ pub extern "C" fn bn_light_water(
     out: *mut f32,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_INST);
     const N: u32 = 16;
     if world.is_null() || out.is_null() || cap < N {
         return 0;
@@ -13052,6 +14576,7 @@ pub extern "C" fn bn_minimap_tile_path(
     buf: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || buf.is_null() || cap == 0 {
         return 0;
     }

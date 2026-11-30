@@ -26,13 +26,14 @@ use benilla_protocol::messages::{
 
 use crate::net::find_equip_slot;
 use benilla_ui::script::{
-    ActionSlot, ActionState, AuraState, BindingInput, ChatSend, ContainerSlot, ContainerState,
-    ContainerUse, DeathAction, DeathUiState, FiredInput, HeldInput, InvSlotView, InventorySlots,
-    LootRow, LootState, MerchantItem, MerchantState, NearestMode, PartyMemberInfo, PartyRequest,
-    PartyState, PlayerRecord, QuestAction, QuestPanel, QuestState, ScriptCall, ScriptValue,
-    SelectionRequest, SessionRequest, ShapeshiftFormView, SpellBookState, SpellSlotView,
-    SpellTabView, UiScript, UnitBase, UnitCombatStats, UnitGuids, UnitState, UnitTokenParse,
-    UseArm, UseFork, VmKind, WornDisplay, EQUIPMENT_BAG,
+    ActionSlot, ActionState, AuraState, BankBagSlots, BankState, BindingInput, ChatSend,
+    ContainerSlot, ContainerState, ContainerUse, DeathAction, DeathUiState, EnchantView, FiredInput,
+    HeldInput, InspectView, InvSlotView, InventorySlots, LootRow, LootState, MerchantItem,
+    MerchantState, NearestMode, PartyMemberInfo, PartyRequest, PartyState, PlayerRecord,
+    QuestAction, QuestPanel, QuestState, ScriptCall, ScriptValue, SelectionRequest, SessionRequest,
+    ShapeshiftFormView, SpellBookState, SpellSlotView, SpellTabView, UiScript, UnitBase,
+    UnitCombatStats, UnitGuids, UnitReach, UnitState, UnitTokenParse, UseArm, UseFork, VmKind,
+    WornDisplay, EQUIPMENT_BAG,
 };
 
 use crate::item_vm::ItemVm;
@@ -53,22 +54,47 @@ const NPC_FLAG_GOSSIP: u32 = 0x1;
 const ATTACK_SPELL: u32 = 6603;
 /// The corpse-run window the server force-repops after.
 const RELEASE_WINDOW: f64 = 360.0;
+/// The reclaim radius, squared, in yards: `0xb4e2ac` holds 1600.0, 40 yd, with no hysteresis.
+const CORPSE_RANGE_SQ: f32 = 1600.0;
+
+/// Which side of that radius the latch (`0xb4e324`) holds, and so which of the three announcements
+/// the frame owes (`0x492130` in range, `0x4920f0` the instance variant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CorpseRange {
+    /// On the corpse's map, within reach: the stock `RECOVER_CORPSE` popup's button.
+    In,
+    /// Within reach of the entrance whose corpse lies inside an instance: the message-only variant.
+    InInstance,
+    /// A cached answer, too far to touch.
+    Out,
+}
 
 thread_local! {
     static WORLD: Cell<*mut BnWorld> = const { Cell::new(std::ptr::null_mut()) };
     static CATS: RefCell<Option<Catalogs>> = const { RefCell::new(None) };
     static FEED: RefCell<Feed> = RefCell::new(Feed::new());
+    static INSPECT: RefCell<InspectTarget> = RefCell::new(InspectTarget { token: None });
+}
+
+#[derive(Default)]
+struct InspectTarget {
+    token: Option<String>,
 }
 
 /// Every client table the feed reads beside a descriptor, loaded once per UI load.
 pub(crate) struct Catalogs {
-    races: Option<ChrRaces>,
-    classes: Option<ChrClasses>,
+    pub(crate) races: Option<ChrRaces>,
+    pub(crate) classes: Option<ChrClasses>,
+    pub(crate) areas: Option<benilla_formats::AreaTableCatalog>,
+    pub(crate) lfg_dungeons: Option<Vec<benilla_ui::script::LfgDungeon>>,
     pub(crate) spells: Option<SpellCatalog>,
     pub(crate) items: Option<ItemDisplayCatalog>,
+    pub(crate) enchants: Option<benilla_formats::EnchantCatalog>,
+    pub(crate) random_properties: Option<benilla_formats::RandomPropertyCatalog>,
     pub(crate) factions: Option<FactionCatalog>,
     creature_types: Option<CreatureTypeTable>,
     pub(crate) skills: Option<SkillLineCatalog>,
+    pub(crate) locks: Option<benilla_formats::LockCatalog>,
     /// `ItemClass.dbc` / `ItemSubClass.dbc`: `GetItemInfo`'s type pair and the tooltip's type
     /// cell (`0x48e070`, `0x48e311`, `0xc0db90`).
     pub(crate) item_classes: Option<benilla_formats::ItemClassCatalog>,
@@ -80,6 +106,10 @@ pub(crate) struct Catalogs {
     pub(crate) spell_durations: Option<benilla_formats::SpellDurationCatalog>,
     pub(crate) spell_radii: Option<benilla_formats::SpellRadiusCatalog>,
     pub(crate) spell_ranges: Option<benilla_formats::SpellRangeCatalog>,
+    /// `SpellCastTimes.dbc`: the spell tooltip's cast cell (`0x6e3340` behind `0x52eb4d`).
+    pub(crate) spell_cast_times: Option<benilla_formats::SpellCastTimeCatalog>,
+    /// `SpellShapeshiftForm.dbc`: the spell tooltip's required-form line (`0x52f10a`).
+    pub(crate) forms: std::collections::HashMap<u32, benilla_formats::ShapeshiftForm>,
     /// `QuestHeaderList.dbc`: the `ZoneOrSort` id behind each quest-log group's title.
     pub(crate) quest_headers: Option<QuestHeaderNames>,
     /// `QuestInfo.dbc`: the bare tag word behind a quest-log row.
@@ -88,6 +118,8 @@ pub(crate) struct Catalogs {
     pub(crate) talents: Option<benilla_formats::TalentCatalog>,
     /// `DurabilityCosts.dbc` + `DurabilityQuality.dbc`: the vendor's repair price.
     durability: Option<DurabilityTables>,
+    /// `BankBagSlotPrices.dbc`: the next bank bag's copper price.
+    bank_prices: Option<benilla_formats::BankBagSlotPrices>,
     /// `NPCSounds.dbc` + `CreatureDisplayInfo.dbc`: the greeting kits a select plays (`0x60c270`).
     pub(crate) greetings: Option<benilla_formats::NpcGreetingCatalog>,
     race_teams: HashMap<u8, i8>,
@@ -99,21 +131,29 @@ impl Catalogs {
             return Self {
                 races: None,
                 classes: None,
+                areas: None,
+                lfg_dungeons: None,
                 spells: None,
                 items: None,
+                enchants: None,
+                random_properties: None,
                 factions: None,
                 creature_types: None,
                 skills: None,
+                locks: None,
                 item_classes: None,
                 item_sub_classes: None,
                 item_sets: None,
                 spell_durations: None,
                 spell_radii: None,
                 spell_ranges: None,
+                spell_cast_times: None,
+                forms: std::collections::HashMap::new(),
                 quest_headers: None,
                 quest_tags: None,
                 talents: None,
                 durability: None,
+                bank_prices: None,
                 greetings: None,
                 race_teams: HashMap::new(),
             };
@@ -121,21 +161,39 @@ impl Catalogs {
         Self {
             races: load_chr_races(chain).ok(),
             classes: load_chr_classes(chain).ok(),
+            areas: benilla_formats::load_area_table_catalog(chain).ok(),
+            lfg_dungeons: benilla_formats::load_lfg_dungeons(chain).ok().map(|rows| {
+                rows.into_iter()
+                    .map(|r| benilla_ui::script::LfgDungeon {
+                        name: r.name,
+                        min_level: r.min_level,
+                        max_level: r.max_level,
+                        kind: r.kind,
+                        side: r.side,
+                    })
+                    .collect()
+            }),
             spells: load_spell_catalog(chain).ok(),
             items: load_item_display_catalog(chain).ok(),
+            enchants: benilla_formats::load_enchant_catalog(chain).ok(),
+            random_properties: benilla_formats::load_random_property_catalog(chain).ok(),
             factions: load_faction_catalog(chain).ok(),
             creature_types: load_creature_type_table(chain).ok(),
             skills: load_skill_line_catalog(chain).ok(),
+            locks: benilla_formats::load_lock_catalog(chain).ok(),
             item_classes: benilla_formats::load_item_classes(chain).ok(),
             item_sub_classes: benilla_formats::load_item_sub_classes(chain).ok(),
             item_sets: benilla_formats::load_item_sets(chain).ok(),
             spell_durations: benilla_formats::load_spell_durations(chain).ok(),
             spell_radii: benilla_formats::load_spell_radii(chain).ok(),
             spell_ranges: benilla_formats::load_spell_ranges(chain).ok(),
+            spell_cast_times: benilla_formats::load_spell_cast_times(chain).ok(),
+            forms: benilla_formats::load_shapeshift_forms(chain).unwrap_or_default(),
             quest_headers: load_quest_header_names(chain).ok(),
             quest_tags: load_quest_tag_names(chain).ok(),
             talents: benilla_formats::load_talent_catalog(chain).ok(),
             durability: load_durability_tables(chain).ok(),
+            bank_prices: benilla_formats::load_bank_bag_slot_prices(chain).ok(),
             greetings: benilla_formats::load_npc_greeting_catalog(chain).ok(),
             race_teams: load_race_pvp_teams(chain).unwrap_or_default(),
         }
@@ -161,6 +219,24 @@ pub(crate) fn world_ptr() -> *mut BnWorld {
 }
 
 /// Read the load's catalogs where a lane runs beside the VM (the talent window's learn clicks).
+/// A race id's display name at the client's locale column (`ChrRaces`), for the `$R` macro.
+pub(crate) fn race_name(id: u8) -> Option<String> {
+    CATS.with(|c| {
+        let c = c.borrow();
+        let races = c.as_ref()?.races.as_ref()?;
+        races.names(u32::from(id)).map(|(n, _)| n.to_string())
+    })
+}
+
+/// A class id's display name (`ChrClasses`), for the `$C` macro.
+pub(crate) fn class_name(id: u8) -> Option<String> {
+    CATS.with(|c| {
+        let c = c.borrow();
+        let classes = c.as_ref()?.classes.as_ref()?;
+        classes.name(u32::from(id)).map(str::to_string)
+    })
+}
+
 pub(crate) fn with_catalogs<R>(f: impl FnOnce(&Catalogs) -> R) -> Option<R> {
     CATS.with(|c| c.borrow().as_ref().map(f))
 }
@@ -290,6 +366,13 @@ struct Feed {
     actions: Vec<(u8, u8, u32)>,
     action_slots: HashMap<u32, ActionSlot>,
     action_states: HashMap<u32, ActionState>,
+    /// The cooldown triple last pushed per slot, `None` when the timer is cold. Kept apart from
+    /// [`Feed::action_states`] so a sweeping timer never re-fires `ACTIONBAR_UPDATE_STATE`.
+    action_cd: HashMap<u32, Option<(i64, u32, bool)>>,
+    /// The last seen `SpellHistory` flush edge and prune epoch: an expiry has to reach the VM
+    /// too, else the last frame of a sweep never gets its `SetTimer(0, 0, 0)`.
+    cd_generation: u64,
+    cd_epoch: u64,
     auras: Vec<(u32, u8, bool)>,
     target_auras: (u64, Vec<(u32, u8, bool)>),
     /// The open loot window's fixed layout, `None` while closed.
@@ -310,6 +393,15 @@ struct Feed {
     containers: HashMap<i64, ContainerState>,
     /// The last doll snapshot, so the push and its `UNIT_INVENTORY_CHANGED` ride a real change.
     last_inv: Option<InventorySlots>,
+    /// The open bank's purchase row and the last bank-bag item snapshot.
+    bank: Option<BankState>,
+    bank_banker: Option<u64>,
+    last_bank_bags: Option<BankBagSlots>,
+    /// Descriptor guids distinguish identical bank items whose pushed views compare equal.
+    last_bank_bag_guids: [u64; 6],
+    last_vault_guids: [u64; 24],
+    /// The inspected player's last equipment view for this VM.
+    last_inspect: Option<InspectView>,
     /// The last stat sheet, so its events ride a real change.
     last_stats: Option<UnitCombatStats>,
     /// The bag item in containers 1..=4, indexed `id - 1`: a change from nonzero is `BAG_CLOSED`.
@@ -320,12 +412,24 @@ struct Feed {
     died_at: Option<f64>,
     corpse_ms: u32,
     corpse_at: Option<f64>,
+    /// The reclaim-range latch (`0xb4e324`): the range the last frame announced, so the events
+    /// ride a change. `None` is the hide.
+    corpse_range: Option<CorpseRange>,
+    /// Whether the corpse ask is out for the current ghost (`0x491f50` runs at world entry and on
+    /// the ghost bit, never as a poll).
+    corpse_asked: bool,
     resurrect: (u64, bool, bool),
+    /// The last `SMSG_SPIRIT_HEALER_CONFIRM` count the VM was told about, so each confirm
+    /// opens the healer's dialog once.
+    spirit_confirm: u32,
 
     held: HeldAxes,
 
     /// The item tooltip's templates, sets and player-requirement state.
     item_vm: ItemVm,
+
+    /// The spell tooltips: every spell the VM's builders were hovered for.
+    spell_vm: crate::spell_vm::SpellVm,
 
     /// The talent window's pages and learn clicks.
     talent_vm: crate::talent_vm::TalentVm,
@@ -344,6 +448,7 @@ struct HeldAxes {
     strafe_right: bool,
     turn_left: bool,
     turn_right: bool,
+    ascend: bool,
 }
 
 impl HeldAxes {
@@ -398,6 +503,9 @@ impl Feed {
             actions: Vec::new(),
             action_slots: HashMap::new(),
             action_states: HashMap::new(),
+            action_cd: HashMap::new(),
+            cd_generation: 0,
+            cd_epoch: 0,
             auras: Vec::new(),
             target_auras: (0, Vec::new()),
             loot: None,
@@ -407,15 +515,25 @@ impl Feed {
             quest_shown_name: None,
             containers: HashMap::new(),
             last_inv: None,
+            bank: None,
+            bank_banker: None,
+            last_bank_bags: None,
+            last_bank_bag_guids: [0; 6],
+            last_vault_guids: [0; 24],
+            last_inspect: None,
             last_stats: None,
             bag_guids: [0; 4],
             last_seats: Seats::new(),
             died_at: None,
             corpse_ms: 0,
             corpse_at: None,
+            corpse_range: None,
+            corpse_asked: false,
             resurrect: (0, false, false),
+            spirit_confirm: 0,
             held: HeldAxes::default(),
             item_vm: ItemVm::default(),
+            spell_vm: crate::spell_vm::SpellVm::default(),
             talent_vm: crate::talent_vm::TalentVm::default(),
             forms: Vec::new(),
         }
@@ -431,7 +549,7 @@ pub(crate) fn cstr<const N: usize>(buf: &[std::ffi::c_char; N]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn norm_icon(path: Option<String>) -> Option<String> {
+pub(crate) fn norm_icon(path: Option<String>) -> Option<String> {
     path.map(|p| p.replace('/', "\\"))
 }
 
@@ -478,6 +596,44 @@ fn spell_action_texture(
         d.icon.clone()
     };
     norm_icon(face)
+}
+
+/// The unarmed auto-attack face (`0x84bf58`): what the reference shows in place of
+/// Attack's own `Temp` art when nothing else names the weapon.
+const SPELL_RESET_ICON: &str = r"Interface\Buttons\Spell-Reset";
+/// `UNIT_FLAG_DISARMED`.
+const UNIT_FLAG_DISARMED: u32 = 0x0020_0000;
+/// The main-hand seat inside `PLAYER_FIELD_INV_SLOT_HEAD`, the space
+/// [`net::inventory_rows`] reports: the cloak sits at 14 and the weapon at 15 (`0x4e6870`
+/// reads the equipment array at `+0x78`), which is what `net.rs`'s own main-hand lookup
+/// already assumes.
+const SLOT_MAINHAND: u8 = 15;
+
+/// The melee auto-attack icon (`0x4e6870`), first match wins: `Spell-Reset` while disarmed
+/// (`0x4e68df`), the main-hand item's icon, then `Spell-Reset` for an empty hand. This is
+/// why the reference never shows Attack's own spell icon.
+fn attack_action_texture(
+    own: Option<&ObjectFields>,
+    cats: Option<&Catalogs>,
+    inv: &[net::BnNetInvItem],
+) -> Option<String> {
+    let main = inv
+        .iter()
+        .find(|r| r.bag == net::BAG_EQUIPPED && r.slot == SLOT_MAINHAND);
+    let class = main
+        .and_then(|r| net::ui_item_slot_template(r.entry))
+        .map(|t| t.class);
+    if own.is_some_and(|f| f.unit_flags() & UNIT_FLAG_DISARMED != 0)
+        && class == Some(ITEM_CLASS_WEAPON)
+    {
+        return Some(SPELL_RESET_ICON.to_string());
+    }
+    main.and_then(|r| {
+        cats.and_then(|c| c.items.as_ref())
+            .and_then(|t| t.get(r.info.display_id))
+            .and_then(|d| norm_icon(d.icon.clone()))
+    })
+    .or_else(|| Some(SPELL_RESET_ICON.to_string()))
 }
 
 /// `SPELL_ATTR_EX2_NOT_SHAPESHIFT` (Spell.dbc `AttributesEx2` bit 1): stances and forms only,
@@ -709,6 +865,60 @@ fn inventory_slots(
             .map(|r| inv_slot_view(r, cats, has_relic_slot));
     }
     out
+}
+
+fn enchant_view(cats: Option<&Catalogs>, slot: u8, id: i32) -> Option<EnchantView> {
+    let cat = cats?.enchants.as_ref()?;
+    let row = id.unsigned_abs();
+    let name = cat.name(row)?.to_string();
+    (!cat.tooltip_hides_name(row)).then_some(EnchantView {
+        slot,
+        name,
+        negative: id < 0,
+        ..Default::default()
+    })
+}
+
+fn inspect_slot(fields: &ObjectFields, cats: Option<&Catalogs>, slot0: u8) -> Option<InvSlotView> {
+    let entry = fields.player_visible_item_entry(slot0)?;
+    net::ask_item_template(entry);
+    if net::ui_item_template(entry).is_none() {
+        return Some(InvSlotView {
+            item_id: entry,
+            count: 1,
+            ..Default::default()
+        });
+    }
+    let (base, quality, icon) = item_look(&net::ui_item_info(entry), cats);
+    let roll = fields.player_visible_item_properties(slot0) as i32;
+    let name = base.map(|n| {
+        cats.and_then(|c| c.random_properties.as_ref())
+            .map_or_else(|| n.clone(), |p| p.suffixed_name(&n, roll))
+    });
+    let link = name.as_ref().map(|n| {
+        format!(
+            "|c{}|Hitem:{entry}:0:{roll}:0|h[{n}]|h|r",
+            quality_color(quality)
+        )
+    });
+    let mut enchants = Vec::new();
+    for j in 0..7u8 {
+        if let Some(id) = fields.player_visible_item_enchant(slot0, j) {
+            if let Some(view) = enchant_view(cats, j, id as i32) {
+                enchants.push(view);
+            }
+        }
+    }
+    Some(InvSlotView {
+        item_id: entry,
+        icon,
+        count: 1,
+        quality: quality as i32,
+        name,
+        link,
+        enchants,
+        ..Default::default()
+    })
 }
 
 /// The watched seats as the last pass saw them: the backpack (`bag` 0) and the player's own array
@@ -1077,6 +1287,68 @@ fn localized_label(script: &UiScript, key: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// `DoEmote`'s target: a named player by the canonical exact/longest-prefix/nearest rank,
+/// otherwise the selection; targeting ourselves sends guid 0.
+fn emote_target(
+    arg: Option<&str>,
+    selection: u64,
+    self_guid: u64,
+    names: HashMap<u64, String>,
+    origin: Option<[f32; 3]>,
+) -> u64 {
+    let selected = match arg.filter(|a| !a.is_empty() && !a.starts_with('%')) {
+        Some(query) => {
+            let query = query.trim();
+            let Some(origin) = origin else {
+                return 0;
+            };
+            let mut best: Option<(bool, usize, f32, u64)> = None;
+            for (guid, name) in names {
+                if !benilla_protocol::guid::is_player(guid) {
+                    continue;
+                }
+                let Some(pos) = net::ui_unit_pose(guid) else {
+                    continue;
+                };
+                let dist2 = (pos[0] - origin[0]).powi(2)
+                    + (pos[1] - origin[1]).powi(2)
+                    + (pos[2] - origin[2]).powi(2);
+                let prefix = query
+                    .bytes()
+                    .zip(name.bytes())
+                    .take_while(|(q, n)| q.eq_ignore_ascii_case(n))
+                    .count();
+                let exact = query.eq_ignore_ascii_case(&name);
+                if !exact && prefix == 0 {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((was_exact, best_prefix, best_dist, _)) => match exact.cmp(&was_exact) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => match prefix.cmp(&best_prefix) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Less => false,
+                            std::cmp::Ordering::Equal => dist2 < best_dist,
+                        },
+                    },
+                };
+                if better {
+                    best = Some((exact, prefix, dist2, guid));
+                }
+            }
+            best.map_or(0, |(_, _, _, guid)| guid)
+        }
+        None => selection,
+    };
+    if selected == self_guid {
+        0
+    } else {
+        selected
+    }
+}
+
 /// The stock error line for a key: `DisplayError` (`0x4945b0`) resolves the id through
 /// `GlobalStrings`, which is the player's own localized table, so read the VM's global
 /// and fall back to the key only when the chain lacks the row.
@@ -1150,6 +1422,70 @@ impl Feed {
         slot.1 = watch;
     }
 
+    /// The action bar's cooldowns, read every frame: the facts the wire parked resolve into
+    /// `SpellHistory` records, each occupied slot reads its own and a change re-pushes that slot's
+    /// state. The stock `ActionButton_OnEvent` turns `ACTIONBAR_UPDATE_COOLDOWN` into
+    /// `GetActionCooldown` and `CooldownFrame_SetTimer` (`ActionButton.lua:321`, `:266`), which is
+    /// what arms, sweeps and hides the overlay (`Cooldown.lua`).
+    fn push_cooldowns(
+        &mut self,
+        script: &mut UiScript,
+        cats: Option<&Catalogs>,
+        own: &ObjectFields,
+    ) {
+        let now = std::time::Instant::now();
+        let row = |spell: u32| {
+            cats.and_then(|c| c.spells.as_ref())
+                .and_then(|s| s.get(spell))
+        };
+        crate::cooldowns::drain(
+            &mut |spell| row(spell),
+            own.unit_ranged_attack_time().unwrap_or(0),
+        );
+        crate::cooldowns::sweep(now);
+        // The clock pair the triples are anchored to: the list sampled at `now` and the VM's
+        // `GetTime()` in the same frame, which are the stock display's `start` and `GetTime()`.
+        let ui_now = script.now();
+        let slots: Vec<(u32, u8, u32)> = self
+            .actions
+            .iter()
+            .map(|&(slot, kind, action)| (u32::from(slot) + 1, kind, action))
+            .collect();
+        for (id, kind, action) in slots {
+            let uses = (kind == 0x80)
+                .then(|| net::ui_item_template(action))
+                .flatten()
+                .and_then(|t| t.use_spell);
+            let (spell_id, item_entry, item_category) = match uses {
+                Some(u) => (u.spell_id, action, u.category),
+                None => (action, 0, 0),
+            };
+            let display = row(spell_id);
+            let triple = crate::cooldowns::read(spell_id, item_entry, item_category, display, now)
+                .ui_triple(now, ui_now);
+            if self.action_cd.get(&id) == Some(&triple) {
+                continue;
+            }
+            self.action_cd.insert(id, triple);
+            // A slot whose bar state was never pushed has no button to sweep.
+            if let Some(mut state) = self.action_states.get(&id).copied() {
+                state.cooldown = triple;
+                script.set_action_state(id, Some(state));
+                self.action_states.insert(id, state);
+            }
+        }
+        let generation = crate::cooldowns::generation();
+        let epoch = crate::cooldowns::feed_epoch();
+        if generation != self.cd_generation || epoch != self.cd_epoch {
+            self.cd_generation = generation;
+            self.cd_epoch = epoch;
+            // The flush edge (`0x4b31b0`): every visible button re-reads its timer, which is how a
+            // spell shared by two slots, a category sibling or an expiry reaches the other face.
+            fire(script, "ACTIONBAR_UPDATE_COOLDOWN", Vec::new());
+            fire(script, "SPELL_UPDATE_COOLDOWN", Vec::new());
+        }
+    }
+
     fn push_slow(
         &mut self,
         script: &mut UiScript,
@@ -1183,12 +1519,21 @@ impl Feed {
         for (i, m) in party.members.iter().take(4).enumerate() {
             party_guids[i] = m.guid;
         }
+        // The `npc` token names the conversation's creature. The quest panel's own row wins while
+        // it is open; after a merchant or bank window opens behind `SMSG_GOSSIP_COMPLETE` the
+        // giver cell is empty and the reference's interaction cell (`[0xb4e2d0]`) is what
+        // `MerchantFrame.lua:68`'s `SetPortraitTexture(..., "NPC")` still resolves.
+        let npc_token = if giver.npc != 0 {
+            giver.npc
+        } else {
+            net::ui_interaction_npc()
+        };
         self.guids = UnitGuids {
             player: self_guid,
             pet: pet.unwrap_or(0),
             target: selection,
             mouseover: 0,
-            npc: giver.npc,
+            npc: npc_token,
             party: party_guids,
             party_pets: [0; 4],
             raid: Vec::new(),
@@ -1224,7 +1569,7 @@ impl Feed {
             ("pet", self.guids.pet),
             ("party1", party_guids[0]),
             ("party2", party_guids[1]),
-            ("npc", giver.npc),
+            ("npc", npc_token),
         ];
         for (token, guid) in tokens {
             self.push_unit(script, token, make(guid));
@@ -1330,10 +1675,27 @@ impl Feed {
             }
             if p.level != self.level {
                 if self.level != 0 && !self.first {
+                    // All nine arguments, as the reference formats them (`%d` nine times) and stock's
+                    // `ChatFrame_OnEvent` reads them (`ChatFrame.lua:1283-1320`). Gains the packet did
+                    // not bring are zeros: `if ( argN > 0 )` raises on nil.
+                    let (info, talent_points) = net::take_level_up_gains(p.level).unzip();
+                    let gain = |f: fn(&benilla_protocol::messages::LevelUpInfo) -> i32| {
+                        ScriptValue::Int(i64::from(info.as_ref().map_or(0, f)))
+                    };
                     fire(
                         script,
                         "PLAYER_LEVEL_UP",
-                        vec![ScriptValue::Int(i64::from(p.level))],
+                        vec![
+                            ScriptValue::Int(i64::from(p.level)),
+                            gain(|l| l.health),
+                            gain(|l| l.powers[0]),
+                            ScriptValue::Int(i64::from(talent_points.unwrap_or(0))),
+                            gain(|l| l.stats[0]),
+                            gain(|l| l.stats[1]),
+                            gain(|l| l.stats[2]),
+                            gain(|l| l.stats[3]),
+                            gain(|l| l.stats[4]),
+                        ],
                     );
                 }
                 self.level = p.level;
@@ -1387,6 +1749,7 @@ impl Feed {
                     script.set_action_state(id, None);
                     self.action_slots.remove(&id);
                     self.action_states.remove(&id);
+                    self.action_cd.remove(&id);
                     if !self.first {
                         fire(
                             script,
@@ -1403,6 +1766,7 @@ impl Feed {
             for &(slot, kind, action) in &actions {
                 let id = u32::from(slot) + 1;
                 let texture = match kind {
+                    0x00 if action == ATTACK_SPELL => attack_action_texture(own, cats, &inv),
                     0x00 => spell_action_texture(action, own, cats),
                     0x80 => {
                         let info = net::ui_item_info(action);
@@ -1456,7 +1820,9 @@ impl Feed {
                     auto_repeat: false,
                     is_attack: attack,
                     equipped: false,
-                    cooldown: None,
+                    // A slot dragged onto a spell already on cooldown shows it at once: the last
+                    // triple read for this slot, which the per-frame pass keeps live.
+                    cooldown: self.action_cd.get(&id).copied().flatten(),
                 };
                 if self.action_states.get(&id) != Some(&state) {
                     script.set_action_state(id, Some(state));
@@ -1486,18 +1852,25 @@ impl Feed {
         // `ActiveIconID` are asked, and only a changed face reaches the VM and its buttons.
         if own.is_some() {
             let mut fresh: Vec<(u32, Option<String>)> = Vec::new();
+            // A weapon swap changes Attack's face with no action-table edit, so its slots are
+            // read every frame; the rest only while their `ActiveIconID` aura can move.
+            let inv = net::ui_inventory();
             for (&id, slot) in &self.action_slots {
                 if slot.kind != 0x00 {
                     continue;
                 }
-                let has_active = cats
-                    .and_then(|c| c.spells.as_ref())
-                    .and_then(|s| s.get(slot.action))
-                    .is_some_and(|d| d.active_icon_id != 0);
-                if !has_active {
-                    continue;
-                }
-                let texture = spell_action_texture(slot.action, own, cats);
+                let texture = if slot.action == ATTACK_SPELL {
+                    attack_action_texture(own, cats, &inv)
+                } else {
+                    let has_active = cats
+                        .and_then(|c| c.spells.as_ref())
+                        .and_then(|s| s.get(slot.action))
+                        .is_some_and(|d| d.active_icon_id != 0);
+                    if !has_active {
+                        continue;
+                    }
+                    spell_action_texture(slot.action, own, cats)
+                };
                 if texture != slot.texture {
                     fresh.push((id, texture));
                 }
@@ -1581,6 +1954,209 @@ impl Feed {
         self.first = false;
     }
 
+    /// The open bank's purchase row, its events, and the bank containers/items. The containers
+    /// stream at login even while `BankFrame` is closed, as the reference's item feed does.
+    fn push_bank(&mut self, script: &mut UiScript, cats: Option<&Catalogs>, player: &Option<ObjectFields>) {
+        use benilla_protocol::messages::bank_slot_result;
+        for result in net::take_bank_errors() {
+            let key = match result {
+                bank_slot_result::FAILED_TOO_MANY => "ERR_BANKSLOT_FAILED_TOO_MANY",
+                bank_slot_result::INSUFFICIENT_FUNDS => "ERR_BANKSLOT_INSUFFICIENT_FUNDS",
+                bank_slot_result::NOTBANKER => "ERR_BANKSLOT_NOTBANKER",
+                _ => continue,
+            };
+            fire_error(script, key);
+        }
+        let banker = net::ui_banker();
+        let purchased = player
+            .as_ref()
+            .and_then(|f| f.player_bank_bag_slots_purchased())
+            .unwrap_or(0);
+        let fresh_bank = banker.map(|_| BankState {
+            num_purchased: u32::from(purchased),
+            next_cost: cats
+                .and_then(|c| c.bank_prices.as_ref())
+                .and_then(|p| p.next_slot_price(purchased))
+                .unwrap_or(0),
+        });
+        let switched = self.bank_banker.is_some() && banker.is_some() && self.bank_banker != banker;
+        if fresh_bank != self.bank || switched {
+            let was_open = self.bank.is_some();
+            script.set_bank(fresh_bank.clone());
+            if switched {
+                fire(script, "BANKFRAME_CLOSED", vec![]);
+                fire(script, "BANKFRAME_OPENED", vec![]);
+                let _ = script.take_bank_close();
+            } else {
+                match (was_open, fresh_bank.is_some()) {
+                    (false, true) => fire(script, "BANKFRAME_OPENED", vec![]),
+                    (true, true) => fire(script, "PLAYERBANKBAGSLOTS_CHANGED", vec![]),
+                    (true, false) => fire(script, "BANKFRAME_CLOSED", vec![]),
+                    (false, false) => {}
+                }
+            }
+            self.bank = fresh_bank;
+            self.bank_banker = banker;
+        }
+
+        let inv = net::ui_bank_inventory();
+        let bags = net::ui_bank_bags();
+        let bank_bag_guids: [u64; 6] = std::array::from_fn(|i| {
+            inv.iter()
+                .find(|r| {
+                    r.bag == net::BAG_EQUIPPED && usize::from(r.slot) == 63 + i
+                })
+                .map_or(0, |r| r.guid)
+        });
+        let vault_guids: [u64; 24] = std::array::from_fn(|i| {
+            inv.iter()
+                .find(|r| {
+                    r.bag == benilla_protocol::messages::BAG_PLAYER_INVENTORY && usize::from(r.slot) == 39 + i
+                })
+                .map_or(0, |r| r.guid)
+        });
+        let has_relic_slot = player.as_ref().is_some_and(|f| {
+            f.unit_class().is_some_and(|c| {
+                cats.and_then(|x| x.classes.as_ref())
+                    .is_some_and(|t| t.has_relic_slot(u32::from(c)))
+            })
+        });
+        let mut fresh_bags: BankBagSlots = Default::default();
+        for (i, bag) in fresh_bags.iter_mut().enumerate() {
+            if let Some(row) = inv.iter().find(|r| {
+                r.bag == net::BAG_EQUIPPED && usize::from(r.slot) == 63 + i
+            }) {
+                net::ask_item_template(row.entry);
+                *bag = Some(inv_slot_view(row, cats, has_relic_slot));
+            }
+        }
+        let repainted: Vec<usize> = (0..fresh_bags.len())
+            .filter(|&i| {
+                bank_bag_guids[i] != self.last_bank_bag_guids[i]
+                    || self.last_bank_bags.as_ref().and_then(|b| b[i].as_ref())
+                        != fresh_bags[i].as_ref()
+            })
+            .collect();
+        let old_bank_bag_guids = self.last_bank_bag_guids;
+        self.last_bank_bag_guids = bank_bag_guids;
+        if self.last_bank_bags.as_ref() != Some(&fresh_bags) {
+            script.set_bank_bag_slots(fresh_bags.clone());
+            if !self.first {
+                fire(script, "UNIT_INVENTORY_CHANGED", vec![ev_str("player")]);
+            }
+            self.last_bank_bags = Some(fresh_bags);
+        }
+        if !self.first {
+            for i in repainted {
+                let args = if old_bank_bag_guids[i] != self.last_bank_bag_guids[i] {
+                    Vec::new()
+                } else {
+                    vec![ev_str("player")]
+                };
+                fire(script, "PLAYERBANKSLOTS_CHANGED", args);
+            }
+        }
+
+        let mut fresh: HashMap<i64, ContainerState> = HashMap::new();
+        for &(id, num_slots, entry, _guid) in &bags {
+            let row_bag = if id == -1 {
+                benilla_protocol::messages::BAG_PLAYER_INVENTORY
+            } else {
+                u8::try_from(id + 58).unwrap_or(0)
+            };
+            let mut slots = HashMap::new();
+            for item in &inv {
+                if item.bag != row_bag {
+                    continue;
+                }
+                let slot = if id == -1 {
+                    let wire = u32::from(item.slot);
+                    if !(39..=62).contains(&wire) {
+                        continue;
+                    }
+                    wire - 38
+                } else {
+                    u32::from(item.slot) + 1
+                };
+                if slot == 0 || slot > num_slots {
+                    continue;
+                }
+                net::ask_item_template(item.entry);
+                let template = net::ui_item_slot_template(item.entry);
+                slots.insert(slot, container_slot(item, cats, has_relic_slot, template));
+            }
+            let name = if id == -1 {
+                Some(localized_label(script, "BANK").unwrap_or_else(|| "Bank".to_string()))
+            } else if entry != 0 {
+                let n = cstr(&net::ui_item_info(entry).name);
+                (!n.is_empty()).then_some(n)
+            } else {
+                None
+            };
+            fresh.insert(id, ContainerState { name, num_slots, slots });
+        }
+        let changed: Vec<i64> = fresh
+            .keys()
+            .chain(self.containers.keys())
+            .copied()
+            .filter(|&id| id == -1 || (5..=10).contains(&id))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|id| fresh.get(id) != self.containers.get(id))
+            .collect();
+        let mut closed: Vec<i64> = changed
+            .iter()
+            .copied()
+            .filter(|&id| id >= 5 && !fresh.contains_key(&id))
+            .collect();
+        // A bag swap closes its window even when both pushed bag views compare equal.
+        for (i, &was) in old_bank_bag_guids.iter().enumerate() {
+            let id = i as i64 + 5;
+            if was != 0 && was != self.last_bank_bag_guids[i] && !closed.contains(&id) {
+                closed.push(id);
+            }
+        }
+        for &id in &changed {
+            script.set_container(id, fresh.get(&id).cloned());
+        }
+        for &id in &closed {
+            fire(script, "BAG_CLOSED", vec![ScriptValue::Int(id)]);
+        }
+        let old_vault_guids = self.last_vault_guids;
+        let vault_repainted: Vec<bool> = (0..24)
+            .filter_map(|i| {
+                if vault_guids[i] != old_vault_guids[i] {
+                    Some(false)
+                } else {
+                    let slot = i as u32 + 1;
+                    (fresh.get(&-1).and_then(|c| c.slots.get(&slot))
+                        != self.containers.get(&-1).and_then(|c| c.slots.get(&slot)))
+                    .then_some(true)
+                }
+            })
+            .collect();
+        self.last_vault_guids = vault_guids;
+        if !self.first {
+            for &id in &changed {
+                if id >= 5 && fresh.contains_key(&id) {
+                    fire(script, "BAG_UPDATE", vec![ScriptValue::Int(id)]);
+                }
+            }
+            for same_item in vault_repainted {
+                let args = if same_item {
+                    vec![ev_str("player")]
+                } else {
+                    Vec::new()
+                };
+                fire(script, "PLAYERBANKSLOTS_CHANGED", args);
+            }
+        }
+        for &id in &closed {
+            self.containers.remove(&id);
+        }
+        self.containers.extend(fresh);
+    }
+
     /// Push the player's bag containers: the backpack (0) and each equipped bag (1..=4), the
     /// snapshots `GetContainerNumSlots`/`GetContainerItemInfo`/`GetBagName` read. A bag with no
     /// item in its slot is absent from the map, as the reference leaves it (`GetContainerNumSlots`
@@ -1630,6 +2206,7 @@ impl Feed {
         // The equip command picks its destination slot off the wire thread, where this catalog
         // is not loaded: hand it the one bit of class data the mask reads.
         net::set_relic_slot(has_relic_slot);
+        self.push_bank(script, cats, player);
         // The server's half of the item lock, ahead of every feed: the reference compares the
         // incoming guid with the one still in the descriptor (`0x5ddd42`), so a handler reads the
         // slot as it was. The cursor verbs lock what they move and only the server lifts it; with
@@ -1702,6 +2279,12 @@ impl Feed {
         self.bag_guids = guids;
         for &id in &emptied {
             fire(script, "BAG_CLOSED", vec![ScriptValue::Int(id)]);
+        }
+        // `push_bank` already installed its containers; carry them through this normal-bag diff.
+        for (&id, state) in &self.containers {
+            if id == -1 || (5..=10).contains(&id) {
+                fresh.insert(id, state.clone());
+            }
         }
         let changed: Vec<i64> = fresh
             .keys()
@@ -1889,8 +2472,8 @@ impl Feed {
             return;
         }
         let was_open = self.merchant_key.is_some();
-        self.merchant_key = key.clone();
         let Some((_guid, _)) = key else {
+            self.merchant_key = None;
             if was_open {
                 script.set_merchant(None);
                 fire(script, "MERCHANT_CLOSED", Vec::new());
@@ -1928,6 +2511,15 @@ impl Feed {
                 }
             })
             .collect();
+        script.ask_item_templates(items.iter().map(|item| item.item_id));
+        // Opening before the template answers makes the first hover name-only; the stock
+        // merchant reads those same templates synchronously.
+        if items.iter().any(|item| {
+            net::ui_item_template(item.item_id).is_none() && !net::ui_item_unknown(item.item_id)
+        }) {
+            return;
+        }
+        self.merchant_key = key;
         script.set_merchant(Some(MerchantState {
             items,
             buyback: Vec::new(),
@@ -2036,6 +2628,47 @@ impl Feed {
         if corpse_ms != self.corpse_ms {
             self.corpse_ms = corpse_ms;
             self.corpse_at = (corpse_ms > 0).then(|| self.now + f64::from(corpse_ms) / 1000.0);
+            // The delay handler re-signals whatever range the latch holds, so the popup's button
+            // refreshes the moment the wait ends (`ui/deathui.md:21-28`).
+            self.corpse_range = None;
+        }
+        // The corpse ask: `0x491f50` runs at world entry and off the ghost-bit watcher
+        // (`0x5eeac1`), never as a poll, and the cache dies with the ghost bit (`0x5ee990`).
+        if ghost {
+            if !self.corpse_asked {
+                self.corpse_asked = true;
+                let _ = net::send_cmd(Cmd::CorpseQuery);
+            }
+        } else if self.corpse_asked {
+            self.corpse_asked = false;
+            net::clear_corpse();
+        }
+        let range = self.corpse_asked.then(net::ui_corpse).flatten().map(|c| {
+            let player = net::ui_player();
+            let on_display_map = player
+                .as_ref()
+                .is_some_and(|p| u32::try_from(c.display_map) == Ok(p.map));
+            let near = on_display_map
+                && player.is_some_and(|p| {
+                    let (dx, dy) = (c.position[0] - p.pos[0], c.position[1] - p.pos[1]);
+                    dx * dx + dy * dy <= CORPSE_RANGE_SQ
+                });
+            match (near, u32::try_from(c.display_map) == Ok(c.corpse_map)) {
+                (false, _) => CorpseRange::Out,
+                (true, true) => CorpseRange::In,
+                (true, false) => CorpseRange::InInstance,
+            }
+        });
+        if range != self.corpse_range {
+            let was_latched = self.corpse_range.is_some();
+            self.corpse_range = range;
+            match range {
+                Some(CorpseRange::In) => fire(script, "CORPSE_IN_RANGE", Vec::new()),
+                Some(CorpseRange::InInstance) => fire(script, "CORPSE_IN_INSTANCE", Vec::new()),
+                // Leaving the radius and leaving the ghost state share the one hide event.
+                _ if was_latched => fire(script, "CORPSE_OUT_OF_RANGE", Vec::new()),
+                _ => {}
+            }
         }
         let resurrect = net::ui_resurrect()
             .map(|r| (r.caster, r.sickness, r.has_timer))
@@ -2063,17 +2696,34 @@ impl Feed {
             .and_then(|s| cats.and_then(|c| c.spells.as_ref()).and_then(|t| t.get(s)))
             .map(|d| d.name.clone());
         let spirit_healer = net::ui_spirit_healer();
+        let spirit_confirm = net::ui_spirit_confirm();
+        let (self_level, xp_cost) = net::ui_player().map_or((0, 0), |p| {
+            // The dialog's `CONFIRM_XP_LOSS` argument is 5% of the next level's experience
+            // (`0x5df81e`'s `__ftol(PLAYER_NEXT_LEVEL_XP · 0.05)`), 0 with no player.
+            (p.level, (f64::from(p.next_xp) * 0.05) as i64)
+        });
+        // Read before the push: the string lookup borrows the VM `set_death` needs mutably.
+        let sickness = spirit_sickness_duration(script, self_level);
         script.set_death(DeathUiState {
             release_remaining,
             recovery_delay,
             resurrect_sickness: resurrect.1,
             resurrect_has_timer: resurrect.2,
             spirit_healer_in_range: spirit_healer != 0,
-            sickness_duration: None,
+            sickness_duration: sickness,
             self_res_label,
         });
         if resurrect_edge {
             fire(script, "RESURRECT_REQUEST", vec![ev_str("player")]);
+        }
+        if spirit_confirm != self.spirit_confirm {
+            self.spirit_confirm = spirit_confirm;
+            if spirit_healer != 0 {
+                // `SMSG_SPIRIT_HEALER_CONFIRM` (0x222) is what opens the healer's dialog
+                // (`0x5ed420` into `SpiritHealerDialog` `0x5df730`); only the accept's
+                // `AcceptXPLoss()` sends 0x21c.
+                fire(script, "CONFIRM_XP_LOSS", vec![ScriptValue::Int(xp_cost)]);
+            }
         }
 
         let cast = net::ui_self_cast();
@@ -2187,12 +2837,14 @@ impl Feed {
                 // point, which the click gestures already cover. Nothing holds it here.
                 BindingInput::Start(HeldInput::CameraOrSelectOrMove)
                 | BindingInput::Stop(HeldInput::CameraOrSelectOrMove) => {}
+                BindingInput::Start(HeldInput::Ascend) => self.held.ascend = true,
+                BindingInput::Stop(HeldInput::Ascend) => self.held.ascend = false,
                 BindingInput::Fire(FiredInput::Jump) => player::ui_jump(world),
                 BindingInput::Fire(FiredInput::ToggleRun) => player::ui_toggle_walk(world),
+                BindingInput::Fire(FiredInput::SitOrStand) => player::ui_sit_or_stand(world),
                 BindingInput::Fire(FiredInput::CameraZoomIn(n)) => player::ui_zoom(world, n),
                 BindingInput::Fire(FiredInput::CameraZoomOut(n)) => player::ui_zoom(world, -n),
                 BindingInput::Fire(FiredInput::ToggleAutoRun)
-                | BindingInput::Fire(FiredInput::SitOrStand)
                 | BindingInput::Fire(FiredInput::ToggleSheath) => {}
             }
         }
@@ -2202,6 +2854,7 @@ impl Feed {
         // edges above so a same-frame press and A/D already strafe.
         let (f, s, t) = self.held.axes(player::look_turn());
         player::ui_move(world, f, s, t, true);
+        player::ui_vertical(world, f32::from(self.held.ascend));
         // The heartbeat's turn axis reads right-positive, the body's left-positive.
         net::ui_set_move(f, s, -t, true);
     }
@@ -2286,16 +2939,17 @@ fn build_book(
 /// Push the live session into the interface. `dt` is seconds since the last tick. Returns
 /// whether this tick changed UI state the host must draw now (a frame opened or closed).
 pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
+    let social_changed = CATS.with(|c| crate::social::sync(script, c.borrow().as_ref()));
     if script.vm_kind() != VmKind::InGame {
-        return false;
+        return social_changed;
     }
     if net::ui_self_guid() == 0 {
-        return false;
+        return social_changed;
     }
     let Some(own) = net::ui_self_fields() else {
-        return false;
+        return social_changed;
     };
-    let mut ui_changed = false;
+    let mut ui_changed = social_changed;
     // The model files the interface's panes named with no facts yet. The stock UI's only such
     // ask is the bag buttons' `ItemAnimTemplate` card: its pane sizes from the file's box and
     // seeds its Stand arm once the facts land, and the HUD poses the icon from the same file.
@@ -2311,6 +2965,7 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     }
     // The wire chat lines the network thread queued: fired here, where the VM lives, so the stock
     // `ChatFrame_OnEvent` composes and prints them.
+    crate::chat_vm::flush_text_emotes();
     for (event, args) in net::take_chat_events() {
         script.fire_event(&event, args);
     }
@@ -2318,6 +2973,44 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     // whose text is the player's own `GlobalStrings` row for the reason.
     for reason in net::take_inv_fails() {
         fire_error(script, crate::equip_error::equip_error_key(reason));
+    }
+    // The server's refusal of our own cast: the same `DisplayError` lane, its text the app's
+    // reason table (`cast_fail_text`) resolved through the player's own `GlobalStrings`.
+    for (spell_id, reason, arg) in net::take_cast_fails() {
+        let text = CATS.with(|c| {
+            let cats = c.borrow();
+            let cats = cats.as_ref();
+            let display = cats
+                .and_then(|k| k.spells.as_ref())
+                .and_then(|s| s.get(spell_id));
+            let forms = cats.map(|k| &k.forms);
+            let lua = script.lua();
+            let get = |key: &str| {
+                lua.globals()
+                    .get::<String>(key)
+                    .ok()
+                    .filter(|t| !t.is_empty())
+            };
+            benilla_app::cast_failure_line(display, reason, arg, forms, &get)
+                .map(|(_, text)| text)
+                // A reason past the table, or a key the chain lacks: the code, named.
+                .unwrap_or_else(|| format!("Spell {spell_id} failed ({reason:#04x})"))
+        });
+        fire(script, "UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
+    }
+    // Arrival-time impacts: instant spells reach this queue at GO, missiles at their hand-off.
+    // The wound reaction remains the same `0x60ea70` clip a landed swing uses.
+    for (spell_id, victim) in net::take_spell_hits() {
+        let harmful = CATS.with(|c| {
+            let cats = c.borrow();
+            cats.as_ref()
+                .and_then(|k| k.spells.as_ref())
+                .and_then(|s| s.get(spell_id))
+                .is_some_and(|d| d.is_harmful())
+        });
+        if let Some((anim, full)) = harmful.then(|| net::ui_spell_wound(victim)).flatten() {
+            net::push_event(format!("react|{victim}|{anim}|{}", u8::from(full)));
+        }
     }
     // Walking out of the NPC's 5-yard interaction range closes the menu the way the
     // client's own close core does; the owed GOSSIP_CLOSED then fires below on this tick.
@@ -2327,6 +3020,10 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     // The gossip menu likewise shows itself here: the latch holds it until its greeting lands, so
     // the stock `GossipFrame` opens with its greeting, options and quest rows in one go.
     if crate::gossip_vm::feed(script) {
+        ui_changed = true;
+    }
+    let maps = unsafe { world_ptr().as_ref() }.and_then(|world| world.maps.as_ref());
+    if crate::battlefield_vm::feed(script, maps, net::ui_player().map(|player| player.pos)) {
         ui_changed = true;
     }
     CATS.with(|c| {
@@ -2343,6 +3040,12 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
                 // The talent window reads the same catalogs; its pages rebuild when the known
                 // spells, points, race or class change.
                 feed.talent_vm.feed(script, cats, &own);
+                // The spell and talent tooltips answer their asks here, once the catalogs and the
+                // item templates they name are in.
+                feed.spell_vm.feed(script, cats, &own);
+                // The trainer window reads the same catalogs: its rows resolve the wire list, and
+                // a tradeskill row's icon waits on the product item's template like a vendor row's.
+                crate::trainer_vm::feed(script, cats, &own);
             });
         }
         // The quest log likewise lists what this pushes: our slots whose template has landed.
@@ -2353,6 +3056,7 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
         FEED.with(|f| {
             let mut feed = f.borrow_mut();
             feed.now += f64::from(dt);
+            feed.push_cooldowns(script, cats.as_ref(), &own);
             feed.push_frame(script, cats.as_ref(), &Some(own.clone()), dt);
             feed.until_slow -= dt;
             if feed.until_slow <= 0.0 || feed.first {
@@ -2361,10 +3065,18 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
             }
         });
     });
+    if CATS.with(|c| feed_inspect(script, c.borrow().as_ref())) {
+        ui_changed = true;
+    }
     // The questgiver list has no host panel of its own: the stock `QuestFrame`'s greeting
     // is pushed here, after the feed latched `guids.npc`, so its `UnitName("npc")` reads
     // the giver. Row clicks then land in `giver_intents` against the same `BnNetGiver`.
     if feed_quest_greeting(script) {
+        ui_changed = true;
+    }
+    // A reward panel the host pushed names its choices only once their templates answer: the
+    // repaint happens here, on the tick that has the VM.
+    if crate::quest_log_vm::refresh_reward(script) {
         ui_changed = true;
     }
     // The world map's per-frame feed: the explored bits, the player's zone and the blips the
@@ -2373,7 +3085,8 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     crate::world_map::sync(script);
     // The zone texts and the `ZONE_CHANGED` family, the same `AreaTable` read on the same chunk
     // edge: the stock `ZoneText.xml` splash puts the new zone's name on the screen (`area.rs`).
-    crate::zone_text::sync(script);
+    // The indoor arm reads the room under the body, so it needs the world's placements and chain.
+    crate::zone_text::sync(WORLD.with(|w| w.get()), script);
     // The tutorial banks and the `TUTORIAL_TRIGGER` events they owe, on the same tick: the stock
     // `TutorialFrame`'s pulsing `?` and its popup card (`crates/benilla-app/src/tutorial.rs`).
     crate::tutorial::sync(script);
@@ -2536,7 +3249,17 @@ pub(crate) fn intents(script: &mut UiScript) {
                     continue;
                 };
                 let (bag, slot) = wire_pos(item.bag, item.slot);
-                let _ = net::send_cmd(Cmd::UseItem { bag, slot, spell });
+                let _ = net::send_cmd(Cmd::UseItem {
+                    bag,
+                    slot,
+                    spell,
+                    target: 0,
+                });
+                if let Some(uses) = template.use_spell {
+                    crate::cooldowns::note(crate::cooldowns::Fact::Gcd {
+                        spell: uses.spell_id,
+                    });
+                }
             }
             _ => {}
         }
@@ -2591,6 +3314,12 @@ pub(crate) fn intents(script: &mut UiScript) {
     }
     // `LearnTalent(tab, index)` clicks: the talent row's learn is a `CMSG_LEARN_TALENT`.
     crate::talent_vm::drain(script);
+
+    // The trainer window's verbs: Learn sends `CMSG_TRAINER_BUY_SPELL`, `OpenTrainer` on a player
+    // closes and re-asks, and `CloseTrainer` sends nothing.
+    crate::trainer_vm::drain_buys(script);
+    crate::trainer_vm::drain_open_own(script);
+    crate::trainer_vm::drain_close(script);
 
     // The vendor window. `BuyMerchantItem(index)` names the 1-based row of the stock this feed
     // pushed from [`net::ui_vendor`], so the wire wants the entry that row carries and the guid of
@@ -2682,6 +3411,23 @@ pub(crate) fn intents(script: &mut UiScript) {
             bag_slot,
             count: 1,
         });
+    }
+
+    // `PurchaseSlot` sends the server's implicit next-slot buy; closing is local only.
+    if script.take_bank_purchase() {
+        if let Some(banker) = net::ui_banker() {
+            let _ = net::send_cmd(Cmd::BuyBankSlot(banker));
+        }
+    }
+    if script.take_bank_close() {
+        net::close_bank();
+        script.set_bank(None);
+        FEED.with(|f| {
+            let mut feed = f.borrow_mut();
+            feed.bank = None;
+            feed.bank_banker = None;
+        });
+        fire(script, "BANKFRAME_CLOSED", vec![]);
     }
 
     // `CloseMerchant()` (`0x4fadf0`) sends no packet — but the open vendor is what makes a bag
@@ -2792,6 +3538,8 @@ pub(crate) fn intents(script: &mut UiScript) {
     container_moves(script);
 
     giver_intents(script);
+    let maps = unsafe { world_ptr().as_ref() }.and_then(|world| world.maps.as_ref());
+    crate::battlefield_vm::drain(script, maps);
 
     // Death dialog.
     for action in script.take_death_actions() {
@@ -2881,8 +3629,87 @@ pub(crate) fn intents(script: &mut UiScript) {
                     }
                 }
             }
+            PartyRequest::PromoteUnit(token) => {
+                if let Some(guid) = resolve_token(&token, &guids) {
+                    let _ = net::send_cmd(Cmd::GroupSetLeader(guid));
+                }
+            }
             _ => {}
         }
+    }
+
+    // Channel verbs, emotes and `/random`, in the stock handlers' call order.
+    for request in script.take_emote_requests() {
+        let Some(emotes) = net::ui_emotes() else {
+            continue;
+        };
+        let Some(text_id) = emotes.text_id(&request.token) else {
+            continue;
+        };
+        let emote_id = emotes.text_emote(text_id);
+        let posture = emote_id.and_then(|id| emotes.posture_state(id));
+        let Some((stand_state, move_flags)) = player::ui_emote_state(world) else {
+            continue;
+        };
+        let unit_flags = net::ui_self_fields().map_or(0, |f| f.unit_flags());
+        let swimming = move_flags & benilla_app::move_flags::SWIMMING != 0;
+        let row_flags = emotes.emote_flags(emote_id.unwrap_or(0));
+        let moving = row_flags.is_some_and(|flags| {
+            flags & 0x4000 != 0 && move_flags & benilla_app::move_flags::INTEGRATED != 0
+        });
+        let suppressed = unit_flags & 0x0100_0000 != 0
+            || row_flags.is_none()
+            || row_flags.is_some_and(|flags| {
+                flags & 0x0400 != 0
+                    || (flags & 0x0001 != 0 && stand_state != 0)
+                    || (flags & 0x0080 != 0 && swimming)
+                    || (flags & 0x0200 == 0 && matches!(stand_state, 3 | 7))
+            });
+        if moving && !suppressed && unit_flags & 0x00c0_0004 == 0 {
+            fire_error(script, "ERR_NOEMOTEWHILERUNNING");
+            continue;
+        }
+        if suppressed || (stand_state == 3 && posture.is_none()) {
+            continue;
+        }
+        let self_guid = net::ui_self_guid();
+        let target = emote_target(
+            request.target.as_deref(),
+            net::ui_selection(),
+            self_guid,
+            net::ui_names(),
+            player::ui_pos(world),
+        );
+        if let Some(state) = posture {
+            let _ = net::send_cmd(Cmd::StandStateChange {
+                state: u32::from(state),
+            });
+        }
+        let _ = net::send_cmd(Cmd::TextEmote { text_id, target });
+    }
+    for (min, max) in script.take_roll_requests() {
+        let _ = net::send_cmd(Cmd::RandomRoll { min, max });
+    }
+    for command in script.take_channel_commands() {
+        use benilla_ui::script::ChannelCommand as C;
+        if matches!(command, C::ListAll) {
+            let mut roster = Vec::new();
+            for slot in 1..=10 {
+                if let Ok(Some(name)) = script.eval::<Option<String>>(&format!(
+                    "local _, n = GetChannelName({slot}) return n"
+                )) {
+                    roster.push(format!("{slot}. {name}"));
+                }
+            }
+            let text = if roster.is_empty() {
+                "You are not in any channels.".to_string()
+            } else {
+                format!("Channels: {}", roster.join(", "))
+            };
+            net::push_chat_event("CHAT_MSG_SYSTEM", vec![ScriptValue::Str(text)]);
+            continue;
+        }
+        let _ = net::send_cmd(Cmd::Channel(command));
     }
 
     // Chat, session, display toggles.
@@ -2999,6 +3826,7 @@ pub(crate) fn intents(script: &mut UiScript) {
     for key in script.take_ui_errors() {
         fire_error(script, key);
     }
+    crate::social::drain(script);
     // The tutorial verbs the popup's OK button just called, and the `CMSG_TUTORIAL_*` they owe.
     crate::tutorial::drain(script);
 }
@@ -3012,6 +3840,91 @@ fn quest_row_cmd(npc: u64, quest: u32, icon: u32) -> Cmd {
     } else {
         Cmd::GossipQuest { npc, quest }
     }
+}
+
+fn feed_inspect(script: &mut UiScript, cats: Option<&Catalogs>) -> bool {
+    let mut changed = false;
+    let guids = FEED.with(|f| f.borrow().guids.clone());
+    if let Some(player) = net::ui_player() {
+        let mut ids = script.held_unit_guids();
+        ids.push(player.guid);
+        ids.sort_unstable();
+        ids.dedup();
+        let mut reach = HashMap::new();
+        for guid in ids {
+            let Some(unit) = net::ui_unit(guid) else {
+                continue;
+            };
+            let d = [
+                unit.pos[0] - player.pos[0],
+                unit.pos[1] - player.pos[1],
+                unit.pos[2] - player.pos[2],
+            ];
+            reach.insert(
+                guid,
+                UnitReach {
+                    dist_sq: f64::from(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]),
+                    inspectable: unit.kind == 4 && !attackable(guid),
+                },
+            );
+        }
+        script.set_unit_reach(reach);
+
+        for token in script.take_inspect_notifies() {
+            if let Some(guid) = resolve_token(&token, &guids) {
+                if net::ui_unit(guid).is_some_and(|u| u.kind == 4) {
+                    let _ = net::send_cmd(Cmd::Inspect(guid));
+                    INSPECT.with(|i| i.borrow_mut().token = Some(token));
+                }
+            }
+        }
+        if script.take_inspect_clear() {
+            INSPECT.with(|i| i.borrow_mut().token = None);
+        }
+    } else {
+        script.set_unit_reach(HashMap::new());
+        INSPECT.with(|i| i.borrow_mut().token = None);
+    }
+
+    let resolved = INSPECT
+        .with(|i| i.borrow().token.clone())
+        .and_then(|token| {
+            let guid = resolve_token(&token, &guids)?;
+            let unit = net::ui_unit(guid)?;
+            (unit.kind == 4).then_some((token, guid, unit.fields))
+        });
+    let Some((token, guid, fields)) = resolved else {
+        let cleared = FEED.with(|f| {
+            let mut feed = f.borrow_mut();
+            if feed.last_inspect.take().is_some() {
+                changed = true;
+                true
+            } else {
+                false
+            }
+        });
+        if cleared {
+            script.set_inspect(None);
+        }
+        return changed;
+    };
+    let mut slots = InventorySlots::default();
+    for slot in 1..=19u8 {
+        slots[usize::from(slot)] = inspect_slot(&fields, cats, slot - 1);
+    }
+    let view = InspectView {
+        unit: token.clone(),
+        guid,
+        slots,
+    };
+    let different = FEED.with(|f| f.borrow().last_inspect.as_ref() != Some(&view));
+    if different {
+        FEED.with(|f| f.borrow_mut().last_inspect = Some(view.clone()));
+        script.set_inspect(Some(view));
+        script.fire_event("UNIT_INVENTORY_CHANGED", vec![ScriptValue::Str(token)]);
+        changed = true;
+    }
+    changed
 }
 
 /// `SMSG_QUESTGIVER_QUEST_LIST` → the stock `QuestFrame`'s greeting panel, the port
@@ -3052,14 +3965,8 @@ fn feed_quest_greeting(script: &mut UiScript) -> bool {
             available_levels.push(q.level);
         }
     }
-    let mut greeting = cstr(&giver.body);
-    // The wire text's `$N` is expanded client-side; this crate has no macro engine,
-    // so the one macro a 1.12 quest greeting uses expands here, as the gossip pass does.
-    if greeting.contains("$N") {
-        let names = net::ui_names();
-        let player = names.get(&net::ui_self_guid()).cloned().unwrap_or_default();
-        greeting = greeting.replace("$N", &player);
-    }
+    // The client expands the wire text's `$` macros (the reference's `0x506f70`).
+    let greeting = crate::npc_text::substitute(&cstr(&giver.body));
     let fresh = QuestState {
         panel: QuestPanel::Greeting,
         greeting,
@@ -3099,6 +4006,29 @@ fn feed_quest_greeting(script: &mut UiScript) -> bool {
         Vec::new(),
     );
     true
+}
+
+/// The sickness a spirit-healer res applies at `level`, per vmangos `Player::ResurrectPlayer`:
+/// none below 11, `level - 10` minutes through 19, 10 minutes from 20. Worded with `GENERIC_MIN`,
+/// the minute arm of the reference's formatter (`0x51a3a0` into `0x52fa50`), because
+/// `UIParent.lua:399` asks `GetResSicknessDuration()` for the dialog's text.
+///
+/// Deviation: the minutes come from the server's rule, not from spell 15007's `Spell.dbc`
+/// duration, because the aura the server applies is what the dialog must warn about.
+fn spirit_sickness_duration(script: &UiScript, level: u32) -> Option<String> {
+    let minutes = match level {
+        0..=10 => return None,
+        11..=19 => level - 10,
+        _ => 10,
+    };
+    let lua = script.lua();
+    let template = benilla_ui::strings::plural("GENERIC_MIN", Some(minutes), &|key| {
+        benilla_ui::strings::global(lua, key)
+    })?;
+    Some(benilla_ui::strings::fill(
+        &template,
+        &[benilla_ui::strings::Arg::D(i64::from(minutes))],
+    ))
 }
 
 /// The questgiver chain's Lua intents. The stock `GossipFrame` and `QuestFrame`
@@ -3243,6 +4173,7 @@ fn giver_intents(script: &mut UiScript) {
 /// The `report` leg (`0x501159`, a DECLINE push to a sharing player) has no state in this layer.
 fn close_quest_panel(script: &mut UiScript) {
     net::ui_giver_closed();
+    crate::quest_log_vm::forget_reward();
     script.set_quest(None);
     fire(script, "QUEST_FINISHED", Vec::new());
 }
@@ -3323,7 +4254,7 @@ fn lua_wire_pos(bag: i64, slot1: u32) -> Option<(u8, u8)> {
 /// The inventory row at a wire position: the rows carry their own addressing, 255 (`BAG_EQUIPPED`)
 /// for worn equipment and 0 for the backpack, whose wire seats are `SLOT_PACK_FIRST`..
 fn inv_row_at(wire: (u8, u8)) -> Option<net::BnNetInvItem> {
-    net::ui_inventory().into_iter().find(|r| {
+    net::ui_container_inventory().into_iter().find(|r| {
         if wire.0 == BAG_PLAYER_INVENTORY {
             if r.bag == BAG_PLAYER_INVENTORY || r.bag == net::BAG_EQUIPPED {
                 r.slot == wire.1
@@ -3510,6 +4441,7 @@ fn container_moves(script: &mut UiScript) {
             bag: BAG_PLAYER_INVENTORY,
             slot,
             spell: 0,
+            target: 0,
         });
     }
 }
@@ -3522,7 +4454,7 @@ fn container_use(use_: &ContainerUse) {
         // Bind-on-equip question: the item stays on the cursor under the popup, nothing sent.
         return;
     }
-    let Some(item) = net::ui_inventory()
+    let Some(item) = net::ui_container_inventory()
         .into_iter()
         .find(|i| i.guid == use_.guid)
     else {
@@ -3562,7 +4494,12 @@ fn container_use(use_: &ContainerUse) {
             let Some(spell) = template.use_spell_index() else {
                 return;
             };
-            let _ = net::send_cmd(Cmd::UseItem { bag, slot, spell });
+            let _ = net::send_cmd(Cmd::UseItem {
+                bag,
+                slot,
+                spell,
+                target: 0,
+            });
         }
         UseArm::Sell => {
             let vendor = net::ui_vendor();

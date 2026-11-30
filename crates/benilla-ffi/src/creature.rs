@@ -82,6 +82,7 @@ pub extern "C" fn bn_creature_display_info(
     out: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
@@ -148,6 +149,7 @@ pub extern "C" fn bn_creature_scan(
     out: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
@@ -185,6 +187,7 @@ pub extern "C" fn bn_creature_scan(
 /// Number of `CreatureDisplayInfo` rows (diagnostics; 0 = catalog failed).
 #[no_mangle]
 pub extern "C" fn bn_creature_count(world: *mut BnWorld) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() {
         return 0;
     }

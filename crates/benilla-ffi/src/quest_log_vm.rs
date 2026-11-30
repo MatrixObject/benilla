@@ -9,10 +9,11 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
+use benilla_app::{quest_progress_events, QuestProgressEvent};
 use benilla_protocol::messages::quest_slot_state;
 use benilla_ui::script::{
     QuestItemView, QuestLogDetail, QuestLogEntryView, QuestLogObjectiveView, QuestLogState,
-    UiScript,
+    QuestPanel, QuestState, ScriptValue, UiScript,
 };
 use benilla_ui::strings::{fill, Arg};
 
@@ -118,11 +119,18 @@ fn build_objectives(
             .map(|c| c.name)
             .filter(|n| !n.is_empty());
         let named = if !obj.text.is_empty() {
-            obj.text.as_str()
+            // The wire's override text is a quest string like any other: the client expands
+            // its `$` macros (`0x506f70`) before the leaderboard row is filled, so a
+            // "Beat $N to death" objective must not print its tokens.
+            if obj.text.contains('$') {
+                crate::npc_text::substitute(&obj.text)
+            } else {
+                obj.text.clone()
+            }
         } else if is_go {
-            NAME_PLACEHOLDER
+            NAME_PLACEHOLDER.to_string()
         } else {
-            cached.as_deref().unwrap_or(NAME_PLACEHOLDER)
+            cached.unwrap_or_else(|| NAME_PLACEHOLDER.to_string())
         };
         let key = if !obj.text.is_empty() || is_go {
             "QUEST_OBJECTS_FOUND"
@@ -131,7 +139,7 @@ fn build_objectives(
         };
         let req = obj.required_count;
         let cur = u32::from(counters.get(i).copied().unwrap_or(0)).min(req);
-        if let Some(text) = leaderboard_text(script, key, named, cur, req) {
+        if let Some(text) = leaderboard_text(script, key, named.as_str(), cur, req) {
             lines.push(QuestLogObjectiveView {
                 text,
                 kind: if is_go { "object" } else { "monster" }.into(),
@@ -162,11 +170,24 @@ fn build_objectives(
     lines
 }
 
-/// A template reward or choice `(id, count)` as a row; `SMSG_QUEST_QUERY_RESPONSE` carries no
-/// display id, so the icon comes from the item template through the display catalog.
-fn item_row(entry: u32, count: u32, cats: Option<&Catalogs>) -> QuestItemView {
-    let info = net::ui_item_info(entry);
+/// A template reward or choice `(id, count)` as a row. `display_id` is what the giver's own
+/// message named for this item: `SMSG_QUEST_QUERY_RESPONSE` names none, so a template row passes
+/// 0 and the icon comes from the item template. A choice row's display id does arrive, so its slot
+/// paints before any query answers; its name waits on the template query requested here.
+pub(crate) fn item_row(
+    entry: u32,
+    count: u32,
+    display_id: u32,
+    cats: Option<&Catalogs>,
+) -> QuestItemView {
+    let mut info = net::ui_item_info(entry);
+    if info.display_id == 0 {
+        info.display_id = display_id;
+    }
     let (name, quality, texture) = ui_feed::item_look(&info, cats);
+    if name.is_none() {
+        net::ask_item_template(entry);
+    }
     QuestItemView {
         link: name.as_ref().map(|n| ui_feed::item_link(entry, n, quality)),
         name,
@@ -176,6 +197,60 @@ fn item_row(entry: u32, count: u32, cats: Option<&Catalogs>) -> QuestItemView {
         item_id: entry,
         usable: true,
     }
+}
+
+/// The reward panel's choice rows off the giver latch. 1.12 ships no Item.dbc, so a choice the
+/// player does not hold is unnamed until its template lands: the panel asks on the miss, the
+/// reference's `Items::template` query, and [`refresh_reward`] repaints on the answer.
+pub(crate) fn reward_choices(cats: Option<&Catalogs>) -> Vec<QuestItemView> {
+    let giver = net::ui_giver();
+    giver.choices[..(giver.choice_count as usize).min(6)]
+        .iter()
+        .filter(|c| c.item_id != 0)
+        .map(|c| item_row(c.item_id, c.count, c.display_id, cats))
+        .collect()
+}
+
+/// The reward panel the host last pushed, with the choice rows it managed to name then.
+fn reward_push() -> &'static Mutex<Option<QuestState>> {
+    static S: OnceLock<Mutex<Option<QuestState>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn remember_reward(state: &QuestState) {
+    if let Ok(mut cell) = reward_push().lock() {
+        *cell = Some(state.clone());
+    }
+}
+
+/// A closed frame has no row to repaint.
+pub(crate) fn forget_reward() {
+    if let Ok(mut cell) = reward_push().lock() {
+        *cell = None;
+    }
+}
+
+/// Repaint the open reward panel once a choice's template lands, the reference's
+/// `QUEST_ITEM_UPDATE` (`0x5018c0`). Returns whether it fired.
+pub(crate) fn refresh_reward(script: &mut UiScript) -> bool {
+    let Some(shown) = reward_push().lock().ok().and_then(|c| c.clone()) else {
+        return false;
+    };
+    if shown.panel != QuestPanel::Reward {
+        return false;
+    }
+    let fresh = ui_feed::with_catalogs(|cats| reward_choices(Some(cats)))
+        .unwrap_or_else(|| reward_choices(None));
+    let named = |rows: &[QuestItemView]| rows.iter().filter(|r| r.name.is_some()).count();
+    if fresh.len() != shown.choices.len() || named(&fresh) == named(&shown.choices) {
+        return false;
+    }
+    let mut state = shown;
+    state.choices = fresh;
+    script.set_quest(Some(state.clone()));
+    script.fire_event("QUEST_ITEM_UPDATE", Vec::new());
+    remember_reward(&state);
+    true
 }
 
 /// Group the rows by `ZoneOrSort` and order them the way the reference's rebuild (`0x4dea50`)
@@ -255,7 +330,7 @@ pub(crate) fn feed(script: &mut UiScript, cats: Option<&Catalogs>) {
                     .to_string()
             },
             level: t.level,
-            title: t.title.clone(),
+            title: crate::npc_text::substitute(&t.title),
         })
         .collect();
     let groups = order_groups(&keyed);
@@ -284,7 +359,7 @@ pub(crate) fn feed(script: &mut UiScript, cats: Option<&Catalogs>) {
             };
             entries.push(QuestLogEntryView {
                 quest_id: slot.1,
-                title: template.title.clone(),
+                title: crate::npc_text::substitute(&template.title),
                 level: template.level,
                 tag: tags
                     .and_then(|t| t.resolve(template.quest_type))
@@ -296,21 +371,23 @@ pub(crate) fn feed(script: &mut UiScript, cats: Option<&Catalogs>) {
                 pushable: template.flags & QUEST_FLAGS_SHARABLE != 0,
                 objectives: build_objectives(script, template, &slot.2, &items, cats),
                 detail: Some(QuestLogDetail {
-                    description: template.details.clone(),
-                    objectives_text: template.objectives.clone(),
+                    // The journal shows the wire text, whose `$` tokens the client expands
+                    // (`0x506f70`), same as the giver's panels.
+                    description: crate::npc_text::substitute(&template.details),
+                    objectives_text: crate::npc_text::substitute(&template.objectives),
                     required_money,
                     reward_money,
                     choices: template
                         .choices
                         .iter()
                         .filter(|&&(id, _)| id != 0)
-                        .map(|&(id, count)| item_row(id, count, cats))
+                        .map(|&(id, count)| item_row(id, count, 0, cats))
                         .collect(),
                     rewards: template
                         .rewards
                         .iter()
                         .filter(|&&(id, _)| id != 0)
-                        .map(|&(id, count)| item_row(id, count, cats))
+                        .map(|&(id, count)| item_row(id, count, 0, cats))
                         .collect(),
                     reward_spell: None,
                 }),
@@ -325,9 +402,35 @@ pub(crate) fn feed(script: &mut UiScript, cats: Option<&Catalogs>) {
     if st.last.as_ref() == Some(&fresh) {
         return;
     }
+    // The app's announce pass: which lines this advance implies, in its order, read off the diff
+    // between the last push and this one.
+    let announced = st
+        .last
+        .as_ref()
+        .map(|old| quest_progress_events(script, old, &fresh))
+        .unwrap_or_default();
     st.last = Some(fresh.clone());
     script.set_quest_log(fresh);
     script.fire_event("QUEST_LOG_UPDATE", Vec::new());
+    // Announced after the push, so a handler reads the new log.
+    for event in announced {
+        match event {
+            QuestProgressEvent::Objective(line) => {
+                script.fire_event("UI_INFO_MESSAGE", vec![ScriptValue::Str(line)]);
+            }
+            QuestProgressEvent::Complete { key, text } => {
+                // Both quest keys are `Info` rows (`0xf8`/`0xf9`); a chat-kind row would go to the
+                // composer, which no quest advance raises.
+                if let Some(event) = benilla_ui::messages::kind_of(key).error_event() {
+                    script.fire_event(event, vec![ScriptValue::Str(text)]);
+                }
+            }
+            QuestProgressEvent::Watch(index) => script.fire_event(
+                "QUEST_WATCH_UPDATE",
+                vec![ScriptValue::Int(i64::from(index))],
+            ),
+        }
+    }
 }
 
 /// Forget the session's log: a new character re-asks every template.

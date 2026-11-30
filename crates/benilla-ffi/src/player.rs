@@ -15,7 +15,7 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use benilla_formats::{adt_to_tile_mesh, world_to_chunk};
 
@@ -63,12 +63,19 @@ static HOLD_FRAMES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static MOVER_FRAMES: AtomicU64 = AtomicU64::new(0);
 static MOVER_INSTALLS: AtomicU64 = AtomicU64::new(0);
 static MOVER_TRIS: AtomicU64 = AtomicU64::new(0);
+/// 自身施法期间真正交给宿主的 overlay 动画，按变化打印（低 4 位是遮挡门禁，高位是动画号）。
+static OVERLAY_TRACE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// How far below the last real floor the void guard lets a body fall before it
 /// is restored there (yd). A real floor anywhere below is found by `ground`
 /// long before this; only a true hole in the collision data gets here.
 const VOID_GUARD_DEPTH: f32 = 100.0;
 const GROUND_COS: f32 = 0.642_788;
 const STEP_UP_HEIGHT: f32 = 1.0;
+const CREATURE_STEP_UP_HEIGHT: f32 = 2.0;
+/// The one-sided window a server ride probes for the surface under its path, from the server's own
+/// Z (benilla-app `server_ride::ride_ground`).
+const RIDE_GROUND_UP: f32 = 2.5;
+const RIDE_GROUND_DOWN: f32 = 4.0;
 /// The step-vs-slide slope ratio, `[0x80c740]` (atan ≈ 61.6°): the foot cone's
 /// bevels rise `radius · ratio` from the foot, and the step-up certifies its
 /// landing `H · tan 50°` ahead (`benilla-app`'s `STEP_SLOPE_RATIO`).
@@ -229,6 +236,13 @@ const SWIM_DEPTH_FRAC: f32 = 0.75;
 /// The enter/leave band: hold between `0.75·h - 1/36` and `0.75·h`.
 const SWIM_HYSTERESIS: f32 = 1.0 / 36.0;
 
+/// The clips whose rate is the mover's live speed over the sequence's authored `moveSpeed`
+/// (`0x5fe2f0`, the same set benilla-app's `creature_anim::select::RATE_SCALED` names): Walk, Run,
+/// the turn shuffles, WalkBackwards, the jump bracket, the swim set and the flight/pedals. Every
+/// other clip keeps its authored 1×.
+pub(crate) const RATE_SCALED_ANIMS: [u16; 15] =
+    [4, 5, 11, 12, 13, 37, 38, 39, 42, 43, 44, 45, 135, 143, 187];
+
 // ---- airborne bracket (`player::arc` + `creature_anim::select`) ----
 /// The launch vertical speed above which an arc is a jump and not a step-off
 /// (`benilla-app`'s `JUMP_ARC_MIN_UP`, the split `0x60e480` makes).
@@ -245,10 +259,6 @@ const FALL_FAR_TIME: f32 = 0.5;
 /// 833 through `bn_model_anim_by_id`), which is why a flat jump - 825 ms of arc -
 /// shows the launch pose through the whole flight.
 const JUMP_ENTER_MS: f32 = 833.0;
-/// The landing one-shot's authored length (ms): JumpEnd is 1000 on Human and on
-/// the mount (Orc authors 1500) and JumpLandRun 833 on Human, so one window fits
-/// the arcs the player actually sees.
-const LAND_MS: f32 = 1000.0;
 /// Shortest time off the ground that counts as a landing. The capsule sweep
 /// misses the floor for a single frame on a slope, and treating every such gap
 /// as a takeoff+landing restarted the gait ~20x/s (the `5 -> 187 -> 5` burst);
@@ -320,6 +330,13 @@ pub struct BnPlayerState {
     /// the mount node carries the whole combination.
     pub mount_pitch: f32,
     pub mount_roll: f32,
+    /// Playback rate of the base clip (`0x5fe2f0`): the body's horizontal speed over the sequence's
+    /// authored `moveSpeed` × its rendered scale, 1× for every clip the law does not scale. The host
+    /// multiplies its animation clock step by it, so a gait's legs run at the speed they mean.
+    pub anim_rate: f32,
+    /// The same rate for the ridden model's gait clip, over the mount file's authored speeds: the
+    /// body plays clip 91 (`Mount`, not rate-scaled) while the mount plays the walk or run.
+    pub mount_anim_rate: f32,
 }
 
 /// Wrap an angle to (-π, π].
@@ -785,6 +802,130 @@ fn mover_wmo_slot_id(uid: u32) -> u64 {
     ((uid as u64) << 2) | 1
 }
 
+struct GoBlock {
+    model: String,
+    pos: [f32; 3],
+    quat: [f32; 4],
+    scale: f32,
+    slot: u64,
+}
+
+impl GoBlock {
+    const NONE: u64 = u64::MAX;
+    const EMPTY: u64 = u64::MAX - 1;
+}
+
+const GO_COLLIDER_YD: f32 = 100.0;
+const GO_COLLIDER_CAP: usize = 256;
+
+enum GoHull {
+    Some(benilla_formats::CollisionMesh),
+    Nothing,
+    Later,
+}
+
+fn go_hull(
+    chain: &mut Option<benilla_formats::Chain>,
+    cache: &mut HashMap<String, benilla_formats::CollisionMesh>,
+    model: &str,
+    started: std::time::Instant,
+) -> GoHull {
+    let spent = started.elapsed() >= std::time::Duration::from_millis(2);
+    let lower = model.to_ascii_lowercase();
+    if lower.ends_with(".wmo") {
+        if let Some(col) = wmo_collision_take(model) {
+            let out = if col.is_empty() {
+                GoHull::Nothing
+            } else {
+                GoHull::Some(col.clone())
+            };
+            cache.insert(model.to_string(), col);
+            return out;
+        }
+        if let Some(hit) = cache.get(model) {
+            return if hit.is_empty() {
+                GoHull::Nothing
+            } else {
+                GoHull::Some(hit.clone())
+            };
+        }
+        if spent {
+            return GoHull::Later;
+        }
+        let Some(chain) = chain.as_mut() else {
+            return GoHull::Later;
+        };
+        let col = benilla_formats::load_wmo_collision_tris(chain, model).unwrap_or_default();
+        let out = if col.is_empty() {
+            GoHull::Nothing
+        } else {
+            GoHull::Some(col.clone())
+        };
+        cache.insert(model.to_string(), col);
+        out
+    } else {
+        match doodad_hull_parked(model) {
+            Some(Some(hull)) => {
+                if hull.is_empty() {
+                    GoHull::Nothing
+                } else {
+                    GoHull::Some(hull)
+                }
+            }
+            Some(None) => GoHull::Nothing,
+            None if spent => GoHull::Later,
+            None => {
+                let Some(chain) = chain.as_mut() else {
+                    return GoHull::Later;
+                };
+                let hull = m2_collision_hull(chain, model);
+                doodad_hull_park(model, hull.clone());
+                match hull {
+                    Some(h) if !h.is_empty() => GoHull::Some(h),
+                    _ => GoHull::Nothing,
+                }
+            }
+        }
+    }
+}
+
+fn mover_go_slot_id(seq: u32) -> u64 {
+    ((seq as u64) << 2) | 3
+}
+
+pub(crate) struct GoItem {
+    pub guid: u64,
+    pub pos: [f32; 3],
+    pub quat: [f32; 4],
+    pub scale: f32,
+    pub model: String,
+}
+
+fn mover_go_mesh(
+    col: &benilla_formats::CollisionMesh,
+    pos: [f32; 3],
+    quat: [f32; 4],
+    scale: f32,
+) -> Option<MoverMesh> {
+    let mut mesh = MoverMesh {
+        layer: 0,
+        verts: Vec::with_capacity(col.positions.len()),
+        tris: Vec::with_capacity(col.indices.len() / 3),
+    };
+    for p in &col.positions {
+        let r = crate::q_rot(quat, *p);
+        mesh.verts.push([
+            r[0] * scale + pos[0],
+            r[1] * scale + pos[1],
+            r[2] * scale + pos[2],
+        ]);
+    }
+    for t in col.indices.chunks_exact(3) {
+        mesh.tris.push([t[0], t[1], t[2]]);
+    }
+    (!mesh.tris.is_empty()).then_some(mesh)
+}
+
 /// 一份 placement 的面：模型的原生行走碰撞集合（`load_wmo_collision_tris`，与 tile 的 grid
 /// 折叠同一个来源、同一份 cache）套上 MODF 位姿。模型的集合还没进 cache 时返回 `None`，
 /// 下一帧再试：不为装一块面在这一帧去读 MPQ。
@@ -810,6 +951,37 @@ fn mover_wmo_mesh(
 }
 
 impl TileCol {
+    /// Bytes this tile's collision really holds: the grid cells and the
+    /// triangles in them, plus the placements they were folded from. The
+    /// collision cache budgets against this rather than the tile count, so one
+    /// city tile's hundred thousand triangles cannot carry the whole ring's
+    /// worth of plains tiles out of the heap.
+    pub(crate) fn bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+
+        fn cells<T>(v: &[Vec<T>]) -> usize {
+            size_of_val(v)
+                + v.iter()
+                    .map(|c| size_of::<Vec<T>>() + c.capacity() * size_of::<T>())
+                    .sum::<usize>()
+        }
+        fn holds<T>(v: &[T]) -> usize {
+            size_of_val(v) + v.len() * size_of::<T>()
+        }
+        size_of::<Self>()
+            + cells(&self.buckets)
+            + cells(&self.wmo_cells)
+            + cells(&self.cam_cells)
+            + cells(&self.doodad_cells)
+            + holds(&self.wmos)
+            + holds(&self.doodads)
+            + holds(&self.liquids)
+            + holds(&self.wmo_liquids)
+            + holds(&self.modd)
+            + holds(&self.wmo_world)
+            + holds(&self.cam_world)
+    }
+
     fn new() -> Self {
         Self {
             buckets: (0..256).map(|_| Vec::new()).collect(),
@@ -848,9 +1020,18 @@ impl TileCol {
     /// tile is still inside the grid). Grid X follows world Y and grid Y
     /// follows world X, as `world_to_chunk` names its axes.
     fn wmo_local(tx: i32, ty: i32, x: f32, y: f32) -> (i32, i32) {
-        let gx = ((17066.666 - y) / WMO_CELL).floor() as i32;
-        let gy = ((17066.666 - x) / WMO_CELL).floor() as i32;
-        (gx - tx * 32 + WMO_MARGIN, gy - ty * 32 + WMO_MARGIN)
+        let gx = ((17066.666 - y) / WMO_CELL).floor() as i128;
+        let gy = ((17066.666 - x) / WMO_CELL).floor() as i128;
+        let lx = gx
+            .saturating_sub(i128::from(tx) * 32)
+            .saturating_add(i128::from(WMO_MARGIN));
+        let ly = gy
+            .saturating_sub(i128::from(ty) * 32)
+            .saturating_add(i128::from(WMO_MARGIN));
+        (
+            lx.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32,
+            ly.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32,
+        )
     }
 
     /// Cell index of a world point, `None` outside this tile's grid.
@@ -1727,6 +1908,54 @@ pub struct Player {
     ui_input: Option<[f32; 3]>,
     /// A `Jump()` binding's one-shot, spent on the next tick.
     ui_jump: bool,
+    /// Held swim vertical command from the binding layer, independent of roam's raw axis.
+    ui_vertical: f32,
+    /// A `SitOrStand()` press (the X key, `/sit`, the Lua verb): resolved against the
+    /// stand state on the next tick, as the reference's one setter `0x5ed430` is.
+    sit_ask: bool,
+    /// Our own `UNIT_FIELD_BYTES_1` byte 0 as the server's update carried it: 0 stand,
+    /// 1 sit, 3 sleep, 8 kneel. The echo every body's pose reads.
+    server_stand: u8,
+    /// The local commit over the echo (`[player+0x1d68]`, written by the reference's
+    /// `0x6127b0`), cleared once the echo lands on it.
+    stand_pending: Option<u8>,
+    /// The posture gate's death test: `unit_is_dead` or the feign-death dynflag
+    /// (`0x5ed4ac`, `0x5ed4b2`) — not `dead`, which also reads stand state 7.
+    posture_dead: bool,
+    /// `bn_player_tick` resolves the self `UNIT_FIELD_DISPLAYID`'s body M2 for
+    /// `body_model_display` (0 = none yet), the file the host animates and therefore the one that
+    /// authors the posture clips.
+    body_model_display: u32,
+    /// The authored length, in seconds, of each posture one-shot on the body M2 behind
+    /// [`Self::body_model_display`], in `pose_clip_slot`'s order (enter then exit for sit, sleep and
+    /// kneel); 0 = not authored, when the loop takes over at once.
+    pose_clips: [f32; 6],
+    /// The authored length, in seconds, of the two landing one-shots on the body M2 behind
+    /// [`Self::body_model_display`]: `[JumpEnd 39, JumpLandRun 187]`. A landing holds its own clip,
+    /// not a fixed window: cutting short (`OrcMale` authors 1500) or holding the last frame past
+    /// the end (`HumanMale` authors 833) is what reads as a stumble at the handover back to the
+    /// gait. 0 = the body does not author it, when the client's ownership test misses and the gait
+    /// takes the landing (`0x711960`).
+    land_clips: [f32; 2],
+    /// `moveSpeed` × the body's rendered scale of each [`RATE_SCALED_ANIMS`] clip on the body M2
+    /// behind [`Self::body_model_display`], in that order: the divisor a move-set clip's playback
+    /// rate is taken over (`0x5fe2f0`).
+    rate_move_speed: [f32; RATE_SCALED_ANIMS.len()],
+    /// The get-down or get-up one-shot in flight (`posture_enter_anim`/`posture_exit_anim`) and the
+    /// seconds of its clip left; benilla-app brackets the pose loop by the clip's own length
+    /// (`creature_anim::driver::mode`'s `Mode::Entering` and `Mode::Exiting`).
+    pose_anim: u32,
+    pose_left_s: f32,
+    /// The posture the bracket last saw, for the edge test.
+    pose_prev: u8,
+    /// 起身交还镜头: a body that leaves a posture commits the camera's facing at the next mouse
+    /// sample, a snap rather than a delta (`0x5103e0`).
+    pose_stand_snap: bool,
+    /// The last level the server's update carried for us, 0 until the first: a body's first read of
+    /// its own level is an arrival, and the app's `UNIT_FIELD_LEVEL` edge stream skips creation.
+    level_seen: u32,
+    /// A level edge owed the ding's effect, spent by `bn_player_tick` on the frame it lands.
+    ding_owed: bool,
     // ---- the airborne arc and its animation bracket (`player::arc`) ----
     /// Feet Z at the arc's launch (`StartFalling`'s `+0x7c`): the pre-step height,
     /// so a flat jump's descent never reads as a far fall.
@@ -1795,6 +2024,9 @@ pub struct Player {
     /// The display the mode was resolved for (a preview mount reports its
     /// fallback file as `u32::MAX`); 0 = nothing mounted / no answer yet.
     mount_tilt_display: u32,
+    /// [`Self::rate_move_speed`]'s table for the ridden model instead of the body: the divisor of a
+    /// mounted gait's rate (`0x5fe2f0` plays the clip on the mount).
+    mount_rate_speed: [f32; RATE_SCALED_ANIMS.len()],
     /// The smoothed ground normal under the mount (WoW world axes, up = +Z).
     tilt_up: [f32; 3],
     /// The mount node's pitch/roll for the host, radians (UE FRotator sign).
@@ -1816,6 +2048,10 @@ pub struct Player {
     wmo_to_install: Vec<(u64, MoverMesh)>,
     /// tile 卸载时摘掉的 placement 块 id，下一帧的 `sync_mover_slots` 一并交给物理世界。
     wmo_released: Vec<u64>,
+    go_blocks: HashMap<u64, GoBlock>,
+    go_seq: u32,
+    go_to_install: Vec<(u64, MoverMesh)>,
+    go_released: Vec<u64>,
     /// 步进体上一帧自己的脚底（WoW 轴）。宿主直接写了 `pos`（测试、登录/传送、游泳段交回）
     /// 时用它发现漂移，并按传送重新 `set_pose`，避免两套位姿各走各的。
     mover_pose: [f32; 3],
@@ -1854,6 +2090,21 @@ impl Player {
             overlay_weight: 0.0,
             ui_input: None,
             ui_jump: false,
+            ui_vertical: 0.0,
+            sit_ask: false,
+            server_stand: 0,
+            stand_pending: None,
+            posture_dead: false,
+            body_model_display: 0,
+            pose_clips: [0.0; 6],
+            land_clips: [0.0; 2],
+            rate_move_speed: [0.0; RATE_SCALED_ANIMS.len()],
+            pose_anim: 0,
+            pose_left_s: 0.0,
+            pose_prev: 0,
+            pose_stand_snap: false,
+            level_seen: 0,
+            ding_owed: false,
             fall_start_z: 0.0,
             jump_zspeed: 0.0,
             airborne_s: 0.0,
@@ -1879,6 +2130,7 @@ impl Player {
             body_turn_step: 0.0,
             mount_tilt_mode: 0,
             mount_tilt_display: 0,
+            mount_rate_speed: [0.0; RATE_SCALED_ANIMS.len()],
             tilt_up: [0.0, 0.0, 1.0],
             mount_pitch: 0.0,
             mount_roll: 0.0,
@@ -1889,6 +2141,10 @@ impl Player {
             wmo_unbuilt: std::collections::VecDeque::new(),
             wmo_to_install: Vec::new(),
             wmo_released: Vec::new(),
+            go_blocks: HashMap::new(),
+            go_seq: 0,
+            go_to_install: Vec::new(),
+            go_released: Vec::new(),
             mover_pose: [x, y, 0.0],
         };
         // 步进体与宿主出生位姿对齐。否则 `MoverSession` 内部的脚底停在 Bevy 原点，
@@ -1925,7 +2181,8 @@ impl Player {
         // benilla 的步进体也重seat：清速度与贴地状态，下一帧由它重新分类。
         self.mover.set_pose(pos);
         self.mover_pose = pos;
-        self.mover_dirty = true;
+        // 同图传送只重设位姿；整块碰撞面重装会丢 WMO 安装队列并造成秒级卡顿。
+        // 换图由 Player::new 立脏，tile 变化由 sync_mover_slots 逐帧跟进。
     }
 
     /// 整块重装当前 tile 集的碰撞面：登录/传送换图，以及单元测试手工搭的场景。先把账上
@@ -1944,9 +2201,16 @@ impl Player {
                 down.push(row.slot);
             }
         }
+        for (_, row) in self.go_blocks.drain() {
+            if row.slot != GoBlock::NONE && row.slot != GoBlock::EMPTY {
+                down.push(row.slot);
+            }
+        }
         self.wmo_unbuilt.clear();
         self.wmo_to_install.clear();
         self.wmo_released.clear();
+        self.go_to_install.clear();
+        self.go_released.clear();
         self.mover_dirty = false;
         self.sync_mover_slots(down, true);
         // placement 的账按当前窗子重列：世界刚被清空，欠的块由后面的 `fold_wmo_blocks` 补上。
@@ -1967,6 +2231,8 @@ impl Player {
         // 记，这里只把欠的交给物理世界、把出窗的摘掉。
         down.append(&mut self.wmo_released);
         up.append(&mut self.wmo_to_install);
+        down.append(&mut self.go_released);
+        up.append(&mut self.go_to_install);
         // 卸载的 tile：它装过的块全部摘掉，账本丢掉这一行。
         let tiles = &self.tiles;
         self.mover_slots.retain(|k, (have, _)| {
@@ -2037,6 +2303,120 @@ impl Player {
         );
     }
 
+    fn diag(line: &str) {
+        eprintln!("{line}");
+        crate::mem_count::log(&format!("{line}\n"));
+    }
+
+    fn sync_gameobjects(
+        &mut self,
+        chain: &mut Option<benilla_formats::Chain>,
+        cache: &mut HashMap<String, benilla_formats::CollisionMesh>,
+        items: &[GoItem],
+    ) {
+        let t_go = std::time::Instant::now();
+        let mut owed = 0usize;
+        let mut released: Vec<u64> = Vec::new();
+        for (guid, b) in self.go_blocks.iter() {
+            if items.iter().any(|it| it.guid == *guid) {
+                continue;
+            }
+            if b.slot != GoBlock::NONE && b.slot != GoBlock::EMPTY {
+                Self::diag(&format!("bn_go: - {:016X} slot={} 出窗/消失", guid, b.slot));
+                released.push(b.slot);
+            }
+        }
+        self.go_blocks
+            .retain(|guid, _| items.iter().any(|it| it.guid == *guid));
+        self.go_released.append(&mut released);
+        for it in items {
+            let settled = self.go_blocks.get(&it.guid).is_some_and(|b| {
+                b.slot != GoBlock::NONE
+                    && b.model == it.model
+                    && b.pos == it.pos
+                    && b.quat == it.quat
+                    && b.scale == it.scale
+            });
+            if settled {
+                continue;
+            }
+            if let Some(old) = self.go_blocks.get(&it.guid) {
+                if old.slot != GoBlock::NONE && old.slot != GoBlock::EMPTY {
+                    Self::diag(&format!(
+                        "bn_go: - {:016X} slot={} 位姿变了",
+                        it.guid, old.slot
+                    ));
+                    self.go_released.push(old.slot);
+                }
+            }
+            let slot = match go_hull(chain, cache, &it.model, t_go) {
+                GoHull::Nothing => {
+                    Self::diag(&format!("bn_go: 0 {:016X} 没有面 {}", it.guid, it.model));
+                    GoBlock::EMPTY
+                }
+                GoHull::Later => GoBlock::NONE,
+                GoHull::Some(col) => match mover_go_mesh(&col, it.pos, it.quat, it.scale) {
+                    Some(mesh) => {
+                        let tris = mesh.tris.len();
+                        let aabb =
+                            mesh.verts
+                                .iter()
+                                .fold(([f32::MAX; 3], [f32::MIN; 3]), |mut acc, v| {
+                                    for i in 0..3 {
+                                        acc.0[i] = acc.0[i].min(v[i]);
+                                        acc.1[i] = acc.1[i].max(v[i]);
+                                    }
+                                    acc
+                                });
+                        self.go_seq += 1;
+                        let slot = mover_go_slot_id(self.go_seq);
+                        Self::diag(&format!(
+                            "bn_go: + {:016X} slot={} tris={tris} 面 {:?} 盒 ({:.1},{:.1},{:.1})-({:.1},{:.1},{:.1}) 位 {:.1} {:.1} {:.1} {}",
+                            it.guid,
+                            slot,
+                            it.quat,
+                            aabb.0[0],
+                            aabb.0[1],
+                            aabb.0[2],
+                            aabb.1[0],
+                            aabb.1[1],
+                            aabb.1[2],
+                            it.pos[0],
+                            it.pos[1],
+                            it.pos[2],
+                            it.model
+                        ));
+                        self.go_to_install.push((slot, mesh));
+                        slot
+                    }
+                    None => GoBlock::EMPTY,
+                },
+            };
+            if slot == GoBlock::NONE {
+                owed += 1;
+            }
+            self.go_blocks.insert(
+                it.guid,
+                GoBlock {
+                    model: it.model.clone(),
+                    pos: it.pos,
+                    quat: it.quat,
+                    scale: it.scale,
+                    slot,
+                },
+            );
+        }
+        let installs = self.go_to_install.len();
+        if installs != 0 || !self.go_released.is_empty() {
+            Self::diag(&format!(
+                "bn_go: book={} up={installs} down={} owed={owed} ms={:.1}",
+                self.go_blocks.len(),
+                self.go_released.len(),
+                t_go.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+    }
+
     /// 一帧步进交给 benilla：本帧速度折成 `dir/speed`，位置、竖直速度与着地全部取回。
     /// `hold` = 登录/传送的座位保持或 WMO 折层未完成，冻结一帧（不步进、重力关闭）。
     fn mover_tick(&mut self, dt: f32, jump: bool, hold: bool) {
@@ -2063,6 +2443,7 @@ impl Player {
         // 水面行走在本宿主恒关（UE 端没有 water walking 模式），液体高度一律不喂；
         // 游泳由 ffi 自己的泳道处理，见 `use_mover`。
         let t_step = std::time::Instant::now();
+        let before = self.pos;
         let frame = self.mover.step(dt, dir, speed, jump, None);
         // 普查：非重建帧的步进成本（`install` 自己有单独一行），每 20 帧一行。
         let f = MOVER_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2075,6 +2456,43 @@ impl Player {
             );
         }
         self.pos = frame.pos;
+        if speed > 0.5 {
+            let want = speed * dt;
+            let got =
+                ((self.pos[0] - before[0]).powi(2) + (self.pos[1] - before[1]).powi(2)).sqrt();
+            if want > 0.05 && got < want * 0.35 {
+                static LAST_BLOCK_FRAME: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let fnow = MOVER_FRAMES.load(Ordering::Relaxed);
+                let last = LAST_BLOCK_FRAME.swap(fnow, Ordering::Relaxed);
+                if fnow - last >= 20 {
+                    let near = self
+                        .go_blocks
+                        .iter()
+                        .filter(|(_, b)| b.slot != GoBlock::NONE && b.slot != GoBlock::EMPTY)
+                        .map(|(guid, b)| {
+                            (
+                                ((b.pos[0] - self.pos[0]).powi(2)
+                                    + (b.pos[1] - self.pos[1]).powi(2))
+                                .sqrt(),
+                                *guid,
+                                b.model.as_str(),
+                            )
+                        })
+                        .min_by(|a, c| a.0.partial_cmp(&c.0).unwrap_or(std::cmp::Ordering::Equal));
+                    match near {
+                        Some((d, guid, model)) if d < 6.0 => Self::diag(&format!(
+                            "bn_block: 令 {want:.2} 得 {got:.2} 位 {:.1} {:.1} {:.1} 近GO {:016X} 距 {d:.2} {}",
+                            self.pos[0], self.pos[1], self.pos[2], guid, model
+                        )),
+                        _ => Self::diag(&format!(
+                            "bn_block: 令 {want:.2} 得 {got:.2} 位 {:.1} {:.1} {:.1} 无近邻GO（挡人是 tile/WMO）",
+                            self.pos[0], self.pos[1], self.pos[2]
+                        )),
+                    }
+                }
+            }
+        }
         self.mover_pose = frame.pos;
         self.vel = [frame.horiz_vel[0], frame.horiz_vel[1], frame.vel_y];
         // benilla 的起跳帧 `grounded` 仍为 true（`benilla-app/src/player/mover.rs:130` 的
@@ -2092,7 +2510,16 @@ impl Player {
     /// Load the tile under the player plus its neighbours, at most one new ADT
     /// per call (a full 3x3 would hitch on the first frame), then evict
     /// anything more than one tile away.
+    /// Bytes the walking window keeps: every collision tile it holds, folded.
+    /// Diagnostic (the `bn_mem` census); the window is not a cache and has no
+    /// budget, so its weight is only ever printed, never trimmed.
+    pub(crate) fn mem_bytes(&self) -> usize {
+        self.tiles.values().map(TileCol::bytes).sum()
+    }
+
     fn ensure_tiles(&mut self, archives: &[benilla_mpq::Archive]) {
+        let _src = crate::mem_count::in_tag(crate::mem_count::T_COL);
+
         let (tx, ty) = Self::tile_of(self.pos[0], self.pos[1]);
         let mut wanted = Vec::new();
         for dx in -1..=1 {
@@ -2117,6 +2544,7 @@ impl Player {
             match crate::collision_tile_take(&self.map, k.0, k.1) {
                 Some(t) => {
                     eprintln!("bn_player: collision tile ({},{}) parked", k.0, k.1);
+                    crate::mem_count::watch("mover_parked");
                     self.tiles.insert(k, t);
                     adopted = true;
                 }
@@ -2128,6 +2556,7 @@ impl Player {
                             k.1,
                             t0.elapsed().as_secs_f64() * 1000.0
                         );
+                        crate::mem_count::watch("mover_sync");
                         self.tiles.insert(k, t);
                         adopted = true;
                     }
@@ -2507,6 +2936,39 @@ impl Player {
             // Folded: the placement list (a city's runs to thousands) is dead weight.
             t.modd = Vec::new();
         }
+        // The rest of the walking window folds too, nearest tile first, once the
+        // body's own tile is whole. `bn_ground_clamp_z` answers "no floor yet"
+        // while a tile owes its WMO set, and a remote unit's floor is that same
+        // cast: a neighbour that never folds leaves every unit inside it on the
+        // server's Z, which reads as an NPC hanging above the grass until the
+        // player crosses the tile line. The work is finite, the models are
+        // already in `cache`, and a whole window costs this two `wmo_ready`
+        // checks, so it is not a per-frame cost.
+        let owed: Vec<(i32, i32)> = self
+            .tiles
+            .iter()
+            .filter(|(k, t)| **k != (tx, ty) && !(t.wmo_ready && t.cam_ready))
+            .map(|(k, _)| *k)
+            .collect();
+        if !owed.is_empty() {
+            let fold_start = std::time::Instant::now();
+            for k in owed {
+                let Some(t) = self.tiles.get_mut(&k) else {
+                    continue;
+                };
+                build_wmo_collision_step(
+                    t,
+                    k.0,
+                    k.1,
+                    chain,
+                    cache,
+                    std::time::Duration::from_millis(2),
+                );
+                if fold_start.elapsed().as_millis() >= 8 {
+                    break;
+                }
+            }
+        }
     }
 
     /// Run `f` over the terrain triangles in the chunk under (x, y) and its
@@ -2643,7 +3105,7 @@ impl Player {
     fn floors_folding(&self, x: f32, y: f32) -> bool {
         let k = Self::tile_of(x, y);
         match self.tiles.get(&k) {
-            Some(t) => t.wmo_inst < t.wmos.len(),
+            Some(t) => !mover_fold_ready(t, MOVER_KIND_DOODAD),
             None => !self.missing.contains(&k),
         }
     }
@@ -2774,7 +3236,12 @@ impl Player {
     /// water kind accepts a point up to [`SUBMERSION_EPS`] above the surface,
     /// since the probe tests the near rectangle's lowest corner; magma and
     /// slime compare strictly.
-    fn liquid_at(&self, x: f32, y: f32, z: f32) -> Option<(benilla_formats::LiquidKind, f32)> {
+    pub(crate) fn liquid_at(
+        &self,
+        x: f32,
+        y: f32,
+        z: f32,
+    ) -> Option<(benilla_formats::LiquidKind, f32)> {
         let mut best: Option<(benilla_formats::LiquidKind, f32)> = None;
         self.for_each_liquid(x, y, |kind, surface| {
             let eps = if kind.is_fullbright() {
@@ -3554,6 +4021,22 @@ impl Player {
         [cp * cy, -cp * sy, sp]
     }
 
+    pub(crate) fn water_position(&self) -> [f32; 3] {
+        self.pos
+    }
+
+    pub(crate) fn water_yaw(&self) -> f32 {
+        self.yaw
+    }
+
+    pub(crate) fn is_swimming(&self) -> bool {
+        self.swimming
+    }
+
+    pub(crate) fn water_contact(&self) -> Option<(benilla_formats::LiquidKind, f32)> {
+        self.liquid_at(self.pos[0], self.pos[1], self.pos[2])
+    }
+
     /// Where the boom first meets something solid, `max` yards out. Every WMO
     /// face counts, a roof exactly like a wall: leaving ceilings to a floor
     /// probe let the eye rise through a roof (and through the city wall's
@@ -3570,8 +4053,11 @@ impl Player {
         let mut scan = |tx: i32, ty: i32, tile: &TileCol| {
             let (ax, ay) = TileCol::wmo_local(tx, ty, from[0], from[1]);
             let (bx, by) = TileCol::wmo_local(tx, ty, end[0], end[1]);
-            for gy in (ay.min(by) - WMO_MARGIN)..=(ay.max(by) + WMO_MARGIN) {
-                for gx in (ax.min(bx) - WMO_MARGIN)..=(ax.max(bx) + WMO_MARGIN) {
+            for gy in ay.min(by).saturating_sub(WMO_MARGIN)..=ay.max(by).saturating_add(WMO_MARGIN)
+            {
+                for gx in
+                    ax.min(bx).saturating_sub(WMO_MARGIN)..=ax.max(bx).saturating_add(WMO_MARGIN)
+                {
                     if !(0..WMO_GRID).contains(&gx) || !(0..WMO_GRID).contains(&gy) {
                         continue;
                     }
@@ -3789,11 +4275,25 @@ impl Player {
         self.server_mount = crate::net::ui_self_mount_display();
         self.mounted = self.server_mount != 0 || self.mount_preview;
         self.cast = crate::net::ui_self_cast();
-        self.dead = crate::net::ui_self_fields().is_some_and(|f| f.unit_is_dead());
+        let fields = crate::net::ui_self_fields();
+        self.dead = fields.as_ref().is_some_and(|f| f.unit_is_dead());
+        // The stand byte rides the same record: it is the echo the local commit waits for.
+        self.server_stand = fields.as_ref().map_or(0, |f| f.unit_stand_state());
+        self.posture_dead = fields
+            .as_ref()
+            .is_some_and(|f| f.unit_is_dead() || f.unit_dynflag_dead());
+        // `0x6045b0`: the ding rides the `UNIT_FIELD_LEVEL` edge, not `SMSG_LEVELUP_INFO`, which
+        // only carries the chat's gains and can land on either side of the update.
+        if let Some(level) = fields.as_ref().and_then(|f| f.unit_level()) {
+            self.ding_owed |= self.level_seen != 0 && level != self.level_seen;
+            self.level_seen = level;
+        }
+        // What is committed picks the mask, never whether the clip plays: the cast
+        // rides the torso over the legs (`0x60f34c`, `creature_anim::route_cast_visuals`)
+        // and owns the whole body when the legs are doing nothing.
         let want = if !self.dead
             && !self.mounted
             && self.grounded
-            && self.lower_body_committed()
             && (self.cast_active() || self.swing_active())
         {
             1.0
@@ -3804,6 +4304,51 @@ impl Player {
         if self.overlay_weight < 0.01 {
             self.overlay_weight = 0.0;
         }
+    }
+
+    /// 服务端自指 spline 的一帧（冲锋、taxi 落地、恐惧）：XY 走它给的路径，地面路径的 Z 取路径
+    /// 脚下那层（`0x616cec` 抹掉 Δz、`0x634040` 重新落地），朝向取切线；步态按路径速度与其
+    /// `SPLINEFLAG_RUNMODE`。返回 `false` 表示这条路径已结束，本帧交回常规的落地与镜头解析。
+    ///
+    /// 这里刻意不置 `mover_dirty`：那面旗要重建碰撞世界，每帧立它就是在路径上反复重装，冲锋
+    /// 因此一顿一顿的。步进体由 `mover_tick` 的 `pos != mover_pose` 自己重新入座。
+    fn tick_self_ride(&mut self, ride: &crate::net::SelfRide) -> bool {
+        let mut pos = ride.pos;
+        if ride.grounded {
+            pos[2] = self
+                .ground(pos[0], pos[1], pos[2] + RIDE_GROUND_UP)
+                .filter(|(z, _)| pos[2] - z <= RIDE_GROUND_DOWN)
+                .map_or(pos[2], |(z, _)| z);
+        }
+        self.pos = pos;
+        if let Some(facing) = ride.facing {
+            self.yaw = facing;
+        }
+        self.model_yaw = self.yaw;
+        self.last_ground = pos;
+        self.mover.set_pose(pos);
+        self.mover_pose = pos;
+        if ride.finished {
+            // 路径终点是 ACK 报出去、也是常规控制接手的姿势：速度清零、让本帧剩下的落地解析
+            // 去找这一层的地板（`server_ride.rs`  ending a ride the same way）。
+            self.input = Input::default();
+            self.ui_jump = false;
+            self.vel = [0.0; 3];
+            self.grounded = false;
+            return false;
+        }
+        // 动画的档位读 `vel` 与 input：路径带着前冲，run_mode 决定跑还是走。
+        self.vel = [
+            self.yaw.cos() * ride.speed,
+            self.yaw.sin() * ride.speed,
+            0.0,
+        ];
+        self.input.forward = 1.0;
+        self.input.walk = !ride.run_mode;
+        self.grounded = true;
+        self.snap_pending = false;
+        self.void_time = 0.0;
+        true
     }
 
     /// One frame: integrate benilla's locomotion, resolve the floor, then place
@@ -3820,6 +4365,15 @@ impl Player {
             return;
         }
         self.sample_server_state(dt);
+        // 服务器把我们挂上它自己的 spline（冲锋、taxi 落地、恐惧）时，这一帧的位姿归那条路径，
+        // 本地输入与预测器全部让位（benilla-app `player/server_ride.rs`）。
+        if !self.dead {
+            if let Some(ride) = crate::net::sample_self_ride() {
+                if self.tick_self_ride(&ride) {
+                    return;
+                }
+            }
+        }
         // The open loot window is the session (`player+0x1d28`); its guid's kind
         // decides whether the body may kneel (`0x612710`).
         self.loot_kneel = crate::net::self_loot_kneel();
@@ -3830,6 +4384,7 @@ impl Player {
             self.vel = [0.0; 3];
             self.attack_left = 0.0;
             self.ui_jump = false;
+            self.ui_vertical = 0.0;
         } else {
             // The stock UI's bindings own the movement axes while they hold one:
             // the world frame runs their Start/Stop bodies, and the host's raw
@@ -3936,7 +4491,11 @@ impl Player {
         let glide = CAM_PIVOT_SMOOTH * dt;
         self.pivot_height += (pivot_target - self.pivot_height).clamp(-glide, glide);
         self.surface = surface;
-        let backpedal = forward < 0.0 && strafe.abs() < 0.01;
+        // `CMovement::GetCurrentSpeed 0x7c4c90` caps a mover by its flag bits alone: a negative
+        // forward axis sets BACKWARD whatever the strafe bit does (`player::flags` takes the
+        // signum of the netted forward axis), and BACKWARD is the branch that takes
+        // `min(run_back, run)`. So a diagonal back travels at the backpedal speed, not at run.
+        let backpedal = forward < 0.0;
 
         // The 1.12 control model: A/D turn the character unless the
         // right mouse button is held, when the host reports them as strafe. A
@@ -3970,14 +4529,22 @@ impl Player {
         let right = [sy, -cy];
         let mag;
         if self.swimming {
-            // The travel basis: forward is the facing pitched by
-            // the aim, strafe stays level, and there is no vertical input.
-            let (sp, cp) = self.cam_pitch.sin_cos();
-            let mut v = [
-                fwd[0] * cp * forward + right[0] * strafe,
-                fwd[1] * cp * forward + right[1] * strafe,
-                sp * forward,
-            ];
+            // The stock travel basis pitches forward by the aim. The host's held ascent keeps
+            // level translation and adds a vertical stroke, as 3.3.5's vertical channel does.
+            let mut v = if self.ui_vertical != 0.0 {
+                [
+                    fwd[0] * forward + right[0] * strafe,
+                    fwd[1] * forward + right[1] * strafe,
+                    self.ui_vertical,
+                ]
+            } else {
+                let (sp, cp) = self.cam_pitch.sin_cos();
+                [
+                    fwd[0] * cp * forward + right[0] * strafe,
+                    fwd[1] * cp * forward + right[1] * strafe,
+                    sp * forward,
+                ]
+            };
             let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             if len > 1.0 {
                 for c in &mut v {
@@ -4045,12 +4612,54 @@ impl Player {
             self.cam_yaw = wrap_pi(self.cam_yaw + d.clamp(-max, max));
         }
 
-        // Jump: an edge. `0x7c6230` takes a swimmer at any depth with the swim seed;
-        // the launch clears the latch and the depth test re-arms it once the arc
-        // halves (`0x7c5de0`), so a deep press surges upward under the water and a
-        // surface press breaches out.
-        let jump = self.input.jump && !self.jump_was_down;
+        // Jump: an edge. A held swim ascent consumes the press instead of breaching; otherwise
+        // `0x7c6230` takes a swimmer at any depth with the swim seed, and the depth test re-arms
+        // the latch once the arc halves (`0x7c5de0`).
+        let jump =
+            self.input.jump && !self.jump_was_down && !(self.swimming && self.ui_vertical > 0.0);
         self.jump_was_down = self.input.jump;
+        // Posture. `SetStandState` (`0x5ed430`) is the one setter the X key, `/sit` and the
+        // AFK sit share: the field echo lands the local prediction, the server's own update
+        // applies ahead of it with no gate and no packet back, and `SitOrStand` toggles
+        // against the state as it now reads.
+        if self.stand_pending == Some(self.server_stand) {
+            self.stand_pending = None;
+        }
+        if let Some(s) = crate::net::take_stand_state_update() {
+            self.apply_stand_locally(s);
+        }
+        let stand_now = self.stand_state();
+        let mut request_stand = self.sit_ask.then(|| u8::from(stand_now == 0));
+        self.sit_ask = false;
+        use benilla_app::move_flags as mf;
+        let flags = self.posture_move_flags();
+        // Movement stands us up volunteered, as the server never does: translation, a
+        // keyboard turn, a jump and water each reach the stand wrapper `0x60be30(0)` from
+        // their own handler (`0x514e0c`, `0x514ef4`, `0x514fb3`, `0x513d1f`). A camera
+        // orbit is not among them.
+        if stand_now != 0 && request_stand.is_none() {
+            let moved = flags & (mf::ANY_MOVE | mf::TURN_LEFT | mf::TURN_RIGHT | mf::SWIMMING) != 0;
+            if moved || jump {
+                request_stand = Some(0);
+            }
+        }
+        // The silent refusal, before any packet: benilla's gate for the health, movement
+        // and SLEEP-while-turning tests, over this frame's word.
+        let refused = request_stand
+            .is_some_and(|s| benilla_app::stand_state_refused(self.posture_dead, flags, s))
+            // `0x5ed430`'s mount-display guard, which refuses in both directions.
+            || self.mounted;
+        if refused {
+            request_stand = None;
+        }
+        if let Some(s) = request_stand.filter(|&s| s != stand_now) {
+            // `0x5ed430` sends at `0x5ed501`, then calls the local apply at `0x5ed53f`.
+            let _ = crate::net::send_cmd(crate::net::Cmd::StandStateChange {
+                state: u32::from(s),
+            });
+            self.apply_stand_locally(s);
+        }
+        self.bracket_posture(dt);
         // The world query gate, `benilla-app/src/player/edge.rs`'s
         // `may_resolve`: ... (see the old-path comment below)
         // 送碰撞块是独立的流式阶段，与本帧走哪条泳道无关（benilla 把 collider 的装上放在
@@ -4159,21 +4768,6 @@ impl Player {
                 // The pose, the speed and the fall clock are kept, so a body caught
                 // mid-air resumes its arc from where it hung once the tile's set
                 // lands, and a standing body keeps its seat.
-                self.void_time = 0.0;
-                self.tick_arc(dt, jump, self.pos[2]);
-            } else if self.standing_still(jump)
-            // 脚下完全没有碰撞数据（hole）时不能"保持 server's Z"——应让重力接管自然下落，
-            // 避免地形空洞里悬空的抖动。WMO upper storey（有天花板/墙壁但无地板）不属于此情况。
-            && self.ground(self.pos[0], self.pos[1], f32::MAX).is_some()
-            {
-                // A body on its feet and committed to no motion keeps its seat:
-                // the reference integrates gravity only for a moving or airborne
-                // mover, so standing on a spot the collision set has no floor for
-                // (a hole in the terrain data, a WMO upper storey) holds the
-                // server's Z instead of pumping a fall and a void-guard restore.
-                self.vel[2] = 0.0;
-                self.grounded = true;
-                self.last_ground = self.pos;
                 self.void_time = 0.0;
                 self.tick_arc(dt, jump, self.pos[2]);
             } else {
@@ -4418,11 +5012,14 @@ impl Player {
         };
     }
 
-    /// The camera eye/target for this frame: the framing pivot at the model
-    /// preset above the feet (clamped by the water corridor), and the eye on the
-    /// arm from the capsule's head to the seat behind it, at the fraction the
-    /// collision sweep settled on - `head + boom * frac`, exactly as
-    /// `benilla-app` seats it. The waterline is part of the sweep, not a clip.
+    /// The camera eye/target for this frame: the eye on the arm from the capsule's head to the
+    /// seat behind the framing pivot, at the fraction the collision sweep settled on - `head +
+    /// boom * frac`, exactly as `benilla-app` seats it - and a point on the view axis in front of
+    /// it. The axis is the orbit's own yaw and pitch (`seat_camera`'s
+    /// `Quat::from_euler(YXZ, cam.yaw, arm_pitch)`), not the eye-to-pivot line: at zoom 0, or with
+    /// the boom parked on the head, that line is the 0.2 yd from the head to the pivot, and the
+    /// view would face straight up and stop answering the mouse. The waterline is part of the
+    /// sweep, not a clip.
     pub(crate) fn camera(&self) -> ([f32; 3], [f32; 3]) {
         let pivot = self.camera_pivot();
         let (head, seat, len) = self.camera_boom();
@@ -4436,7 +5033,22 @@ impl Player {
             head[1] + (seat[1] - head[1]) * frac,
             head[2] + (seat[2] - head[2]) * frac,
         ];
-        (eye, pivot)
+        // The seat-to-pivot span, held to a yard so the point stays outside the near plane at the
+        // shortest zoom. Unclipped, this is the pivot itself.
+        let fwd = self.camera_fwd();
+        let gap = ((pivot[0] - eye[0]).powi(2)
+            + (pivot[1] - eye[1]).powi(2)
+            + (pivot[2] - eye[2]).powi(2))
+        .sqrt()
+        .max(1.0);
+        (
+            eye,
+            [
+                eye[0] + fwd[0] * gap,
+                eye[1] + fwd[1] * gap,
+                eye[2] + fwd[2] * gap,
+            ],
+        )
     }
 
     /// Mouse look: `dx`/`dy` are raw pointer counts (`LOOK_SENSITIVITY` rad
@@ -4449,9 +5061,18 @@ impl Player {
         // The button is held this frame (the host calls even for a zero
         // delta), so the smart follow yields to the drag.
         self.look_active = true;
+        // `0x5145e0`: the hand-off needs turning allowed and a standing body, benilla-app's
+        // `mouse_hands_off_to_body`. A drag on a seated, sleeping or kneeling body orbits the
+        // camera alone and does not stand it up; a corpse turns by neither keys nor mouse.
+        let turn_body =
+            benilla_app::mouse_hands_off_to_body(turn_body && !self.dead, self.stand_state());
         self.look_steer = turn_body;
         let turn = dx * LOOK_SENSITIVITY;
         if turn_body {
+            if std::mem::take(&mut self.pose_stand_snap) {
+                // 起身后的第一个采样整条交还镜头朝向 (`0x5103e0` commits the facing, not a delta).
+                self.yaw = wrap_pi(-self.cam_yaw);
+            }
             // `cam_yaw` is UE yaw, the mirror of the WoW aim: the same turn
             // has the opposite sign, so the camera stays locked to the aim.
             self.yaw = wrap_pi(self.yaw - turn);
@@ -4474,18 +5095,6 @@ impl Player {
             || self.input.strafe.abs() > 0.01
             || self.input.turn.abs() > 0.01
             || (self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1]).sqrt() > 0.1
-    }
-
-    /// A body on its feet, committed to neither translation nor a jump: the
-    /// vertical resolve holds its seat rather than integrating gravity. The
-    /// turn bits do not count - a turning body is stationary (`[9e8] & 0x20000f`).
-    fn standing_still(&self, jump: bool) -> bool {
-        self.grounded
-            && !self.swimming
-            && !jump
-            && self.input.forward.abs() <= 0.01
-            && self.input.strafe.abs() <= 0.01
-            && (self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1]).sqrt() <= 0.1
     }
 
     /// The swing one-shot: armed by the swing packet (`SMSG_ATTACKERSTATEUPDATE`),
@@ -4570,7 +5179,18 @@ impl Player {
     /// the cast's elapsed), so the torso picks the swing up where the legs
     /// interrupted it.
     fn overlay(&self) -> (u32, f32, f32) {
-        if self.dead || self.mounted || !self.grounded || !self.lower_body_committed() {
+        let gating =
+            (self.dead as u32) | ((self.mounted as u32) << 1) | ((!self.grounded) as u32) << 2;
+        let gate = |anim: u32, gates: u32| {
+            if crate::net::cast_trace() && self.cast_active() {
+                let key = (anim << 4) | gates;
+                if OVERLAY_TRACE.swap(key, Ordering::Relaxed) != key {
+                    eprintln!("BnCastLane: overlay anim={anim} gates={gates}");
+                }
+            }
+        };
+        if gating != 0 {
+            gate(0, gating);
             return (0, 0.0, 0.0);
         }
         let (anim, elapsed) = if self.cast_active() {
@@ -4581,6 +5201,7 @@ impl Player {
         } else {
             return (0, 0.0, 0.0);
         };
+        gate(anim, 0);
         if anim == 0 {
             // No clip to ride the torso: a kit with no anim masks nothing.
             return (0, 0.0, 0.0);
@@ -4632,11 +5253,16 @@ impl Player {
                     0
                 }
             };
-            self.land_left_s = if self.land_id != 0 {
-                LAND_MS / 1000.0
-            } else {
-                0.0
+            // The window is the clip's own authored length (`bracket_posture` does the same for the
+            // postures): a body that does not author it loses the landing to the gait at once.
+            self.land_left_s = match self.land_id {
+                39 => self.land_clips[0],
+                187 => self.land_clips[1],
+                _ => 0.0,
             };
+            if self.land_left_s <= 0.0 {
+                self.land_id = 0;
+            }
         }
         if airborne {
             self.airborne_s += dt;
@@ -4717,6 +5343,102 @@ impl Player {
         }
     }
 
+    /// The stand state the body is in: the local commit over the server's echo, which
+    /// is what the pose and the sheath guard read.
+    fn stand_state(&self) -> u8 {
+        self.stand_pending.unwrap_or(self.server_stand)
+    }
+
+    /// The owed level-up ding, spent: resolving its model needs the archives, which only
+    /// `bn_player_tick` holds.
+    fn take_level_ding(&mut self) -> bool {
+        std::mem::take(&mut self.ding_owed)
+    }
+
+    /// The movement word `SetStandState` (`0x5ed430`) gates on — `[[this+0x118]+0x40]`,
+    /// in the bits [`benilla_app::move_flags`] names. The turn bits are the keyboard's
+    /// axes; a camera orbit turns the eye, not the body.
+    fn posture_move_flags(&self) -> u32 {
+        use benilla_app::move_flags as f;
+        let mut w = 0;
+        if self.input.forward > 0.01 {
+            w |= f::FORWARD;
+        } else if self.input.forward < -0.01 {
+            w |= f::BACKWARD;
+        }
+        if self.input.strafe > 0.01 {
+            w |= f::STRAFE_RIGHT;
+        } else if self.input.strafe < -0.01 {
+            w |= f::STRAFE_LEFT;
+        }
+        // The body's turn axis reads left-positive; the wire's reads right-positive.
+        if self.input.turn > 0.01 {
+            w |= f::TURN_LEFT;
+        } else if self.input.turn < -0.01 {
+            w |= f::TURN_RIGHT;
+        }
+        if self.swimming {
+            w |= f::SWIMMING;
+        }
+        w
+    }
+
+    /// The reference's local apply (`0x6127b0`), reached after the send and by the
+    /// server's own update: the prediction is written on a change, and nothing is sent.
+    /// Its stow-a-drawn-weapon half (`0x6127cc`) is the sheath byte, which a sit of
+    /// itself does not move here.
+    fn apply_stand_locally(&mut self, s: u8) {
+        if s != self.stand_state() {
+            self.stand_pending = Some(s);
+        }
+    }
+
+    /// `pose_clips`' base slot for a posture stand state: sit 0, sleep 2, kneel 4, the enter length
+    /// at the base and the get-up one past it. Any other byte has no posture clips to bracket.
+    fn pose_clip_slot(state: u8) -> Option<usize> {
+        match state {
+            1 => Some(0),
+            3 => Some(2),
+            8 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Arm the posture bracket on an edge: the get-down one-shot ahead of the hold and the get-up
+    /// one-shot ahead of the gait, each held for its clip's authored length on this body's model,
+    /// which is benilla-app's `Mode::Entering` and `Mode::Exiting` (`oneshot_finished`). Leaving a
+    /// posture also owes the camera's facing to the body at the next mouse sample (`0x5103e0`).
+    fn bracket_posture(&mut self, dt: f32) {
+        let now = self.stand_state();
+        if now != self.pose_prev {
+            let enter = Self::pose_clip_slot(now);
+            let leave = Self::pose_clip_slot(self.pose_prev);
+            self.pose_anim = match (enter, leave) {
+                (Some(_), _) => u32::from(benilla_app::posture_enter_anim(now)),
+                (None, Some(_)) => u32::from(benilla_app::posture_exit_anim(self.pose_prev)),
+                _ => 0,
+            };
+            self.pose_left_s = match (enter, leave) {
+                (Some(i), _) => self.pose_clips[i],
+                (None, Some(i)) => self.pose_clips[i + 1],
+                _ => 0.0,
+            };
+            if self.pose_left_s <= 0.0 {
+                // The body's model does not author the clip: the client's ownership test misses and
+                // the posture's own pick takes over at once.
+                self.pose_anim = 0;
+            }
+            self.pose_stand_snap = enter.is_none() && leave.is_some();
+            self.pose_prev = now;
+        }
+        if self.pose_left_s > 0.0 {
+            self.pose_left_s = (self.pose_left_s - dt).max(0.0);
+            if self.pose_left_s == 0.0 {
+                self.pose_anim = 0;
+            }
+        }
+    }
+
     fn anim(&self) -> u32 {
         if self.dead {
             return ANIM_DEATH;
@@ -4782,6 +5504,23 @@ impl Player {
         if self.loot_kneeling() {
             return ANIM_LOOT;
         }
+        // A posture the server has the body in enters on its get-down clip, holds the posture loop
+        // while nothing translates it, and leaves on its get-up clip (benilla-app's
+        // `Special::Pose`, whose `interruptible_by_move` lets the gait cut the get-up short). The
+        // clips' lengths come from this body's own model (`bracket_posture`); a keyboard turn keeps
+        // the sit loop rather than answering with the shuffle below.
+        let posture = self.stand_state();
+        let in_pose = matches!(posture, 1 | 3 | 8);
+        let still = self.posture_move_flags() & benilla_app::move_flags::ANY_MOVE == 0;
+        if in_pose && still {
+            if self.pose_anim != 0 {
+                return self.pose_anim;
+            }
+            return u32::from(benilla_app::posture_loop_anim(posture));
+        }
+        if !in_pose && still && self.pose_anim != 0 {
+            return self.pose_anim;
+        }
         let hs = (self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1]).sqrt();
         if hs < 0.1 {
             // Turning in place plays the shuffle (11 left, 12 right), keyed on
@@ -4803,6 +5542,33 @@ impl Player {
         } else {
             4 // Walk
         }
+    }
+
+    /// The base clip's playback rate, `0x5fe2f0`'s `current speed / (moveSpeed · ‖scale‖)`: only a
+    /// [`RATE_SCALED_ANIMS`] clip takes it, and only over a divisor above zero - a signed backwards
+    /// or swimming gait stays 1×, as benilla-app's `scaled_rate` guards.
+    fn anim_rate(&self, anim: u32) -> f32 {
+        self.rate_over(anim, &self.rate_move_speed)
+    }
+
+    /// The same rate for the ridden model, whose own clips and scale the mount table holds.
+    fn mount_anim_rate(&self) -> f32 {
+        if !self.mounted {
+            return 1.0;
+        }
+        self.rate_over(self.mount_anim(), &self.mount_rate_speed)
+    }
+
+    fn rate_over(&self, anim: u32, table: &[f32; RATE_SCALED_ANIMS.len()]) -> f32 {
+        let Some(idx) = RATE_SCALED_ANIMS.iter().position(|&id| id as u32 == anim) else {
+            return 1.0;
+        };
+        let divisor = table[idx];
+        if divisor <= 0.0 {
+            return 1.0;
+        }
+        let hs = (self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1]).sqrt();
+        hs / divisor
     }
 
     fn state(&self) -> BnPlayerState {
@@ -4833,6 +5599,8 @@ impl Player {
             axes: [self.input.forward, self.input.strafe, self.input.turn],
             mount_pitch: self.mount_pitch,
             mount_roll: self.mount_roll,
+            anim_rate: self.anim_rate(self.anim()),
+            mount_anim_rate: self.mount_anim_rate(),
         }
     }
 }
@@ -4949,6 +5717,7 @@ pub extern "C" fn bn_player_reset(
     x: f32,
     y: f32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() || map.is_null() {
         return 0;
     }
@@ -5017,6 +5786,7 @@ pub extern "C" fn bn_player_teleport(
     z: f32,
     yaw: f32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() {
         return 0;
     }
@@ -5050,6 +5820,7 @@ pub extern "C" fn bn_player_input(
     walk: u32,
     up: f32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let Some(p) = player_mut(world) else { return 0 };
     p.input.forward = forward;
     p.input.strafe = strafe;
@@ -5076,6 +5847,21 @@ pub(crate) fn ui_jump(world: *mut BnWorld) {
     }
 }
 
+/// The binding layer's held vertical command for swimming.
+pub(crate) fn ui_vertical(world: *mut BnWorld, direction: f32) {
+    if let Some(p) = player_mut(world) {
+        p.ui_vertical = direction.clamp(-1.0, 1.0);
+    }
+}
+
+/// A `SitOrStand()` press — the X binding, `/sit` and the Lua verb all come through here —
+/// spent on the next locomotion tick against the stand state it then reads.
+pub(crate) fn ui_sit_or_stand(world: *mut BnWorld) {
+    if let Some(p) = player_mut(world) {
+        p.sit_ask = true;
+    }
+}
+
 /// A `ToggleRun()` binding's press: the walk flag the tick then holds.
 pub(crate) fn ui_toggle_walk(world: *mut BnWorld) {
     if let Some(p) = player_mut(world) {
@@ -5095,6 +5881,12 @@ pub(crate) fn ui_zoom(world: *mut BnWorld, notches: f32) {
 /// The body's feet position, for the UI's nearest-unit picks.
 pub(crate) fn ui_pos(world: *mut BnWorld) -> Option<[f32; 3]> {
     unsafe { world.as_ref() }.and_then(|w| w.player.as_ref().map(|p| p.pos))
+}
+
+pub(crate) fn ui_emote_state(world: *mut BnWorld) -> Option<(u8, u32)> {
+    unsafe { world.as_ref() }
+        .and_then(|w| w.player.as_ref())
+        .map(|p| (p.stand_state(), p.posture_move_flags()))
 }
 
 /// The reference's up-edge click predicate (`0x514ae0`), as
@@ -5294,6 +6086,7 @@ pub(crate) fn drive_mouselook(script: &mut benilla_ui::script::UiScript) {
 /// the previous value, so the caller's log line can show what changed.
 #[no_mangle]
 pub extern "C" fn bn_player_swept_mover(on: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let prev = SWEPT_MOVER.swap(on != 0, Ordering::Relaxed);
     u32::from(prev)
 }
@@ -5303,6 +6096,7 @@ pub extern "C" fn bn_player_swept_mover(on: u32) -> u32 {
 /// gravity from wherever it is, so the void guard still catches a bad drop.
 #[no_mangle]
 pub extern "C" fn bn_player_fly(world: *mut BnWorld, on: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let Some(p) = player_mut(world) else { return 0 };
     p.fly = on != 0;
     if !p.fly {
@@ -5320,6 +6114,7 @@ pub extern "C" fn bn_player_fly(world: *mut BnWorld, on: u32) -> u32 {
 /// only orbits, leaving the aim (and WASD's basis) where it was.
 #[no_mangle]
 pub extern "C" fn bn_player_mouse(world: *mut BnWorld, dx: f32, dy: f32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     // The host reports the pointer's travel every frame, in the pixels the law is
     // measured in. It is charged to an undecided press before anything else, as the
     // reference does: a drag spends its click budget whether or not it turns.
@@ -5341,6 +6136,7 @@ pub extern "C" fn bn_player_mouse(world: *mut BnWorld, dx: f32, dy: f32) -> u32 
 /// keeps turning instead of stalling.
 #[no_mangle]
 pub extern "C" fn bn_player_look_session() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     look_session() as u32
 }
 
@@ -5352,6 +6148,7 @@ pub extern "C" fn bn_player_look_session() -> u32 {
 /// view does not jolt on the frame the window returns.
 #[no_mangle]
 pub extern "C" fn bn_player_look_focus(focused: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let focused = focused != 0;
     if !look_session() {
         return focused as u32;
@@ -5376,12 +6173,14 @@ pub extern "C" fn bn_player_look_focus(focused: u32) -> u32 {
 /// player left it. Reads and clears, like the reference's `mem::take`.
 #[no_mangle]
 pub extern "C" fn bn_player_look_released() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     BN_LOOK_RELEASED.with(|r| r.replace(false) as u32)
 }
 
 /// Wheel zoom: `notches` positive = closer (CameraZoomIn 1.0 per notch).
 #[no_mangle]
 pub extern "C" fn bn_player_zoom(world: *mut BnWorld, notches: f32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let Some(p) = player_mut(world) else { return 0 };
     p.cam_target_distance = (p.cam_target_distance - notches).clamp(0.0, CAM_DIST_DEFAULT);
     1
@@ -5398,6 +6197,7 @@ pub extern "C" fn bn_player_zoom(world: *mut BnWorld, notches: f32) -> u32 {
 /// window is still open.
 #[no_mangle]
 pub extern "C" fn bn_player_swing(world: *mut BnWorld) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let Some(p) = player_mut(world) else { return 0 };
     if !p.grounded || p.mounted {
         return 0;
@@ -5412,6 +6212,7 @@ pub extern "C" fn bn_player_swing(world: *mut BnWorld) -> u32 {
 /// is set the key changes nothing.
 #[no_mangle]
 pub extern "C" fn bn_player_toggle_mount(world: *mut BnWorld) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let Some(p) = player_mut(world) else { return 0 };
     if p.server_mount != 0 {
         return 1;
@@ -5466,9 +6267,161 @@ fn resolve_cast_kit(w: &mut BnWorld, spell_id: u32) -> Option<Option<CastKit>> {
     }))
 }
 
+/// Which stage of a spell's visual chain a unit plays, the `SpellVisual.dbc` row's fields 1-3.
+#[derive(Clone, Copy)]
+pub(crate) enum KitStage {
+    /// Field 1, played on the caster at `SMSG_SPELL_START` (`0x6e7700` -> `0x6ec220`).
+    Precast,
+    /// Field 2, played on the caster at `SMSG_SPELL_GO` (`0x6e807b`).
+    Cast,
+    /// Field 3, played on each hit unit at `SMSG_SPELL_GO` (`0x6e8bf0`).
+    Impact,
+}
+
+/// The kit `spell` asks of any unit at `stage`: the clip its `SpellVisualKit` field 2 names, which
+/// `0x60edf0` hands to `0x5fe2f0`, and its populated effect slots as `(attach tag, M2 path)`.
+/// `None` while the tables cannot be read yet, so the tick retries; a stage with no kit row is
+/// `Some((None, []))`, as the client plays nothing for it.
+pub(crate) fn unit_spell_kit(
+    w: &mut BnWorld,
+    spell: u32,
+    stage: KitStage,
+) -> Option<(Option<u32>, Vec<(u16, String)>)> {
+    let trace = crate::net::cast_trace();
+    if w.spells.is_none() {
+        w.spells = w
+            .chain
+            .as_mut()
+            .and_then(|c| benilla_formats::load_spell_catalog(c).ok());
+    }
+    let Some(spell_row) = w.spells.as_ref().and_then(|c| c.get(spell)) else {
+        if trace {
+            eprintln!("BnCastLane: no Spell.dbc row spell={spell}");
+        }
+        return None;
+    };
+    let visual = spell_row.visual;
+    let Some(visuals) = crate::fx::visual_catalog(w) else {
+        if trace {
+            eprintln!("BnCastLane: no visual catalog spell={spell}");
+        }
+        return None;
+    };
+    let Some(stages) = visuals.stages(visual) else {
+        if trace {
+            eprintln!("BnCastLane: no SpellVisual row spell={spell} visual={visual}");
+        }
+        return None;
+    };
+    let (name, kit_id) = match stage {
+        KitStage::Precast => ("precast", stages.precast),
+        KitStage::Cast => ("cast", stages.cast),
+        KitStage::Impact => ("impact", stages.impact),
+    };
+    let Some(kit) = visuals.kit(kit_id) else {
+        if trace {
+            eprintln!("BnCastLane: stage={name} spell={spell} visual={visual} kit={kit_id} absent");
+        }
+        return Some((None, Vec::new()));
+    };
+    let fx: Vec<(u16, String)> = kit
+        .effects()
+        .filter(|(tag, _)| *tag != benilla_formats::WORLD_EFFECT_TAG)
+        .filter_map(|(tag, effect)| {
+            visuals
+                .effect_path(effect)
+                .map(|path| (tag, crate::creature::m2_path(path)))
+        })
+        .collect();
+    let anim = kit.anim_id.map(u32::from);
+    if trace {
+        eprintln!(
+            "BnCastLane: stage={name} spell={spell} visual={visual} kit={kit_id} anim={} fx={}",
+            anim.unwrap_or(0),
+            fx.len()
+        );
+    }
+    Some((anim, fx))
+}
+
+/// The authored length, in seconds, of each posture one-shot on the body M2 the host animates, in
+/// `Player::pose_clip_slot`'s order: enter then exit for sit, sleep and kneel. `0.0` where the
+/// archives, the `CreatureDisplayInfo` row or the clip is missing, when the posture's own pick
+/// takes over at once. benilla-app reads the same file, through its `AnimationPlayer`, at
+/// `oneshot_finished`.
+fn posture_clips(w: &BnWorld, body_model: Option<&str>) -> [f32; 6] {
+    let mut out = [0.0f32; 6];
+    let Some(path) = body_model else {
+        return out;
+    };
+    for (state, base) in [(1u8, 0usize), (3, 2), (8, 4)] {
+        for (slot, id) in [
+            (base, benilla_app::posture_enter_anim(state)),
+            (base + 1, benilla_app::posture_exit_anim(state)),
+        ] {
+            out[slot] = crate::char_body::anim_window(w, path, id)
+                .map_or(0.0, |(_, _, _, dur, _)| dur as f32 / 1000.0);
+        }
+    }
+    out
+}
+
+/// The authored lengths, in seconds, of the two landing one-shots (`[JumpEnd 39, JumpLandRun
+/// 187]`) on the body M2. A 0 reads as "not authored", the same miss [`posture_clips`] reports.
+fn land_clips(w: &BnWorld, body_model: Option<&str>) -> [f32; 2] {
+    let mut out = [0.0f32; 2];
+    let Some(path) = body_model else {
+        return out;
+    };
+    for (slot, id) in [(0usize, 39u16), (1, 187)] {
+        out[slot] = crate::char_body::anim_window(w, path, id)
+            .map_or(0.0, |(_, _, _, dur, _)| dur as f32 / 1000.0);
+    }
+    out
+}
+
+fn check_area_triggers(w: &mut BnWorld) {
+    let Some(map_id) = crate::net::current_map_id() else {
+        return;
+    };
+    let Some(player) = w.player.as_ref() else {
+        return;
+    };
+    let pos = player.pos;
+    let Some(triggers) = w.area_triggers.as_ref() else {
+        return;
+    };
+    if let Some((latched_map, id)) = w.inside_area_trigger {
+        let still_inside = latched_map == map_id
+            && triggers
+                .on_map(map_id)
+                .iter()
+                .find(|trigger| trigger.id == id)
+                .is_some_and(|trigger| trigger.contains(pos));
+        if still_inside {
+            return;
+        }
+    }
+    w.inside_area_trigger = None;
+    let Some(trigger_id) = triggers
+        .first_containing(map_id, pos)
+        .map(|trigger| trigger.id)
+    else {
+        return;
+    };
+    w.inside_area_trigger = Some((map_id, trigger_id));
+    if crate::net::send_cmd(crate::net::Cmd::AreaTrigger(trigger_id)) {
+        crate::net::push_event(format!(
+            "area_trigger|{trigger_id}|{map_id}|{:.2}|{:.2}|{:.2}",
+            pos[0], pos[1], pos[2]
+        ));
+    }
+}
+
 /// Step the player and fill `out` with the pose the host renders.
 #[no_mangle]
 pub extern "C" fn bn_player_tick(world: *mut BnWorld, dt: f32, out: *mut BnPlayerState) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if out.is_null() {
         return 0;
     }
@@ -5476,6 +6429,10 @@ pub extern "C" fn bn_player_tick(world: *mut BnWorld, dt: f32, out: *mut BnPlaye
         return 0;
     }
     let w = unsafe { &mut *world };
+    crate::spell_visual::tick(w, dt);
+    // A 300-400 ms bn_player_tick is the mine's fps dip; the tile/mover split
+    // alone did not account for it, so every block of the tick is marked.
+    let t_all = std::time::Instant::now();
     // Ask the tile worker for the body's own 3x3 window before touching the
     // player: the host's stream window can lag the tile the body walks into,
     // and a sync ADT parse in the tick that adopts it is the border hitch.
@@ -5484,18 +6441,52 @@ pub extern "C" fn bn_player_tick(world: *mut BnWorld, dt: f32, out: *mut BnPlaye
         let map = p.map.clone();
         crate::player_prefetch_window(w, &map, tx, ty);
     }
+    let t_pre = t_all.elapsed();
     // The cast's kits are looked up once per cast, before the tick that reads
     // the hold: the precast clip is held for the cast, the cast clip is kept
-    // for the GO's one-shot.
-    if let Some((spell, _, _)) = crate::net::ui_self_cast() {
+    // for the GO's one-shot. The arm rides the wire's START, so an instant
+    // spell with no cast bar still gets its kit (`0x6e7700`).
+    let self_spell = crate::net::take_self_cast_arm()
+        .or_else(|| crate::net::ui_self_cast().map(|(spell, _, _)| spell));
+    if let Some(spell) = self_spell {
         if w.player.as_ref().is_some_and(|p| p.needs_cast_kit(spell)) {
             if let Some(kit) = resolve_cast_kit(w, spell) {
+                // `0x60edf0` fires every populated slot of the kit it plays, so the
+                // held precast kit glows on our own body too.
+                let (hold_anim, hold_fx) =
+                    unit_spell_kit(w, spell, KitStage::Precast).unwrap_or((None, Vec::new()));
+                // An instant cast has no hold to release, so its precast clip goes out
+                // as a one-shot here: `0x6e7700` calls `play_kit` DISCRETE at cast time 0.
+                let instant = !w.player.as_ref().is_some_and(|p| p.cast_active());
+                if crate::net::cast_trace() {
+                    OVERLAY_TRACE.store(u32::MAX, Ordering::Relaxed);
+                    eprintln!(
+                        "BnCastLane: self kit spell={spell} hold={} release={} fx={} precast_fx={}",
+                        kit.as_ref().and_then(|k| k.hold).unwrap_or(0),
+                        kit.as_ref().and_then(|k| k.release).unwrap_or(0),
+                        kit.as_ref().map_or(0, |k| k.release_fx.len()),
+                        hold_fx.len()
+                    );
+                }
                 if let Some(p) = w.player.as_mut() {
                     p.set_cast_kit(spell, kit);
+                }
+                let guid = crate::net::ui_self_guid();
+                if instant && hold_anim.unwrap_or(0) != 0 {
+                    let full = u32::from(
+                        w.player
+                            .as_ref()
+                            .is_some_and(|p| !p.lower_body_committed() && !p.mounted()),
+                    );
+                    crate::net::push_event(format!(
+                        "react|{guid}|{}|{full}",
+                        hold_anim.unwrap_or(0)
+                    ));
                 }
             }
         }
     }
+    let t_kit = t_all.elapsed();
     // The mount's terrain-conform mode is model data (`GlobalModelFlags & 3`),
     // so it is resolved only when what is ridden changes. A preview mount has
     // no display and reads the host's fallback horse; `0` = nothing mounted.
@@ -5512,42 +6503,183 @@ pub extern "C" fn bn_player_tick(world: *mut BnWorld, dt: f32, out: *mut BnPlaye
         .as_ref()
         .is_some_and(|p| p.mount_tilt_display != key)
     {
-        let mode = if key == 0 {
-            0
-        } else if key == u32::MAX {
-            crate::model_terrain_tilt(&w.archives, PREVIEW_MOUNT_MODEL)
-        } else {
-            let path = crate::creature::catalog(w)
+        let mount_model = match key {
+            0 => None,
+            u32::MAX => Some(PREVIEW_MOUNT_MODEL.to_string()),
+            _ => crate::creature::catalog(w)
                 .and_then(|cat| cat.model(key))
-                .map(|m| crate::creature::m2_path(&m.model_path));
-            path.map_or(0, |p| crate::model_terrain_tilt(&w.archives, &p))
+                .map(|m| crate::creature::m2_path(&m.model_path)),
         };
+        let mode = mount_model
+            .as_deref()
+            .map_or(0, |path| crate::model_terrain_tilt(&w.archives, path));
+        // The ridden model is the one playing the gait clips, so its `moveSpeed` table and its own
+        // rendered scale (`0x5fe2f0`'s `‖row0‖` = `OBJECT_FIELD_SCALE_X` × the display's scale) are
+        // what a mounted rate divides by.
+        let mount_scale = crate::net::ui_self_fields()
+            .and_then(|f| f.object_scale_x())
+            .filter(|s| *s > 0.0)
+            .unwrap_or(1.0)
+            * if key == 0 || key == u32::MAX {
+                1.0
+            } else {
+                crate::selection_ring::display_bounds(w, key).1
+            };
+        let speeds = mount_model
+            .as_deref()
+            .map_or([0.0; RATE_SCALED_ANIMS.len()], |path| {
+                let mut table = [0.0; RATE_SCALED_ANIMS.len()];
+                for (slot, speed) in crate::char_body::anim_move_speeds(w, path, &RATE_SCALED_ANIMS)
+                    .into_iter()
+                    .enumerate()
+                {
+                    table[slot] = speed * mount_scale;
+                }
+                table
+            });
         if let Some(p) = w.player.as_mut() {
             p.mount_tilt_display = key;
             p.mount_tilt_mode = mode;
+            p.mount_rate_speed = speeds;
+        }
+    }
+    let t_mount = t_all.elapsed();
+    // The posture one-shots are bracketed by their authored lengths on the body this display wears:
+    // the self `UNIT_FIELD_DISPLAYID`'s `CreatureDisplayInfo` model, the file the host animates.
+    // Resolved when the display changes, as the mount's conform mode above is.
+    let self_display = crate::net::ui_self_fields()
+        .and_then(|f| f.unit_displayid())
+        .unwrap_or(0)
+        .max(0) as u32;
+    if w.player
+        .as_ref()
+        .is_some_and(|p| p.body_model_display != self_display)
+    {
+        let body = crate::creature::catalog(w)
+            .and_then(|cat| cat.model(self_display))
+            .map(|m| crate::creature::m2_path(&m.model_path));
+        let clips = posture_clips(w, body.as_deref());
+        let land = land_clips(w, body.as_deref());
+        // The divisor `0x5fe2f0` takes is the sequence's `moveSpeed` times the rendered scale of the
+        // model playing it (`‖row0‖`), so the body's `OBJECT_FIELD_SCALE_X` folds in here.
+        let scale = crate::net::ui_self_fields()
+            .and_then(|f| f.object_scale_x())
+            .filter(|s| *s > 0.0)
+            .unwrap_or(1.0);
+        let gait = body
+            .as_deref()
+            .map_or([0.0; RATE_SCALED_ANIMS.len()], |path| {
+                let mut table = [0.0; RATE_SCALED_ANIMS.len()];
+                for (slot, speed) in crate::char_body::anim_move_speeds(w, path, &RATE_SCALED_ANIMS)
+                    .into_iter()
+                    .enumerate()
+                {
+                    table[slot] = speed * scale;
+                }
+                table
+            });
+        if let Some(p) = w.player.as_mut() {
+            p.body_model_display = self_display;
+            p.pose_clips = clips;
+            p.land_clips = land;
+            p.rate_move_speed = gait;
+        }
+    }
+    let t_body = t_all.elapsed();
+    // The level-up ding, on the tick after its `UNIT_FIELD_LEVEL` edge landed: the hardcoded pillar
+    // the client arms at the same 0x13 record the corpse sparkle holds (`0x6208e0` replaces the
+    // record, so a sparkle and a ding never share the body). benilla-app dings every streamed unit's
+    // edge; the bodies this DLL drives are our own. The sound is the model's own `$SND` event, which
+    // the host's particle path has no reader for yet.
+    let ding = w.player.as_mut().is_some_and(|p| p.take_level_ding());
+    if ding {
+        if let Some(path) = crate::fx::level_up_model(w) {
+            let guid = crate::net::ui_self_guid();
+            crate::net::push_event(format!(
+                "fx|kit|{guid}|{}|{path}",
+                crate::fx::HARDCODED_FX_ATTACH
+            ));
+            // The model's `$SND` event names the `LevelUp` kit; with no reader for the
+            // event block yet, the kit the event would ask for is asked for here.
+            crate::audio::play_kit("LevelUp");
+        }
+    }
+    let t_ding = t_all.elapsed();
+    // `0x6e7700` and `0x6e7a70` hand every caster to the same kit player, and `0x6e8bf0` hands the
+    // hit list to the impact kit: a boss's wind-up models, its cast clip and the model that lands
+    // on us go out on the `react|`/`fx|kit|` verbs the host already takes for our own body.
+    for (caster, spell) in crate::net::take_precast_kits() {
+        if let Some((anim, _)) = unit_spell_kit(w, spell, KitStage::Precast) {
+            // `0x60edf0` plays the kit's animation for every kind; kind 4 is the precast loop, and
+            // only an animation id below zero skips the leg.
+            if let Some(anim) = anim {
+                crate::net::push_event(format!("react|{caster}|{anim}|1"));
+            }
+        }
+    }
+    for (caster, spell) in crate::net::take_release_kits() {
+        if let Some((anim, fx)) = unit_spell_kit(w, spell, KitStage::Cast) {
+            if let Some(anim) = anim {
+                crate::net::push_event(format!("react|{caster}|{anim}|1"));
+            }
+            for (tag, path) in fx {
+                crate::net::push_event(format!("fx|kit|{caster}|{tag}|{path}"));
+            }
         }
     }
     // Split borrows: the tile load reads the archives, the WMO build the chain
     // and its shared model cache.
+    let go_from = w.player.as_ref().map(|p| p.pos).unwrap_or([0.0; 3]);
+    let mut go_items: Vec<GoItem> = Vec::new();
+    static NO_GO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let no_go = *NO_GO.get_or_init(|| std::env::var("BN_NO_GO").ok().as_deref() == Some("1"));
+    for c in crate::net::go_colliders(go_from, GO_COLLIDER_YD, GO_COLLIDER_CAP)
+        .into_iter()
+        .filter(|_| !no_go)
+    {
+        let Some(model) = crate::gameobject::model_of(w, c.display_id) else {
+            continue;
+        };
+        go_items.push(GoItem {
+            guid: c.guid,
+            pos: c.pos,
+            quat: c.quat,
+            scale: c.scale,
+            model: model.path,
+        });
+    }
     let Some(p) = w.player.as_mut() else { return 0 };
     // Our own same-map teleport (`MSG_MOVE_TELEPORT_ACK`): benilla-app's
     // `SessionEvent::Teleport` branch, landed here. `set_server_pose` drops the
     // predictor's velocity and adopts the server's feet; the tick's spawn hold
     // keeps that Z until the tile's floor set is whole.
+    let mut teleported = false;
     if let Some((pos, yaw)) = crate::net::take_self_teleport() {
         p.set_server_pose(pos, yaw);
+        teleported = true;
     }
     let t0 = std::time::Instant::now();
     p.ensure_tiles(&w.archives);
     let t1 = std::time::Instant::now();
     p.ensure_wmo(&mut w.chain, &mut w.wmo_collision);
     let t2 = std::time::Instant::now();
+    p.sync_gameobjects(&mut w.chain, &mut w.wmo_collision, &go_items);
+    let t3 = std::time::Instant::now();
     p.tick(dt);
     // The GO's cast kit: `play_kit` DISCRETE once the hold is released
     // (`0x60f34c`): full-body on a standing caster, a masked one-shot on a
     // moving one. A mounted body pins Mount (91) as its base and plays the
     // clip on the torso instead (`0x5fe7b5`, `0x5fed90`), so it is masked too.
     if let Some(spell) = crate::net::take_self_cast_release() {
+        let fx = p.cast_kit_fx(spell).unwrap_or_default();
+        if crate::net::cast_trace() {
+            eprintln!(
+                "BnCastLane: self release spell={spell} anim={} fx={} full={}",
+                p.cast_kit_release(spell).unwrap_or(0),
+                fx.len(),
+                u32::from(!p.lower_body_committed() && !p.mounted())
+            );
+        }
         if let Some(anim) = p.cast_kit_release(spell) {
             let full = u32::from(!p.lower_body_committed() && !p.mounted());
             crate::net::push_event(format!(
@@ -5561,27 +6693,43 @@ pub extern "C" fn bn_player_tick(world: *mut BnWorld, dt: f32, out: *mut BnPlaye
         // a summon's hand orb (`Spells\Summon_PreCast_Hand.mdx` at tags 0x15 and
         // 0x16) lands when the mount does. The host hangs them on the body.
         let guid = crate::net::ui_self_guid();
-        for (tag, path) in p.cast_kit_fx(spell).unwrap_or_default() {
+        for (tag, path) in fx {
             crate::net::push_event(format!("fx|kit|{guid}|{tag}|{path}"));
         }
     }
-    let t3 = std::time::Instant::now();
+    let t4 = std::time::Instant::now();
+    let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
     let tiles_ms = (t1 - t0).as_secs_f64() * 1000.0;
     let wmo_ms = (t2 - t1).as_secs_f64() * 1000.0;
-    let tick_ms = (t3 - t2).as_secs_f64() * 1000.0;
-    if tiles_ms + wmo_ms + tick_ms > 8.0 {
-        eprintln!("bn_player_tick: tiles={tiles_ms:.1} wmo={wmo_ms:.1} tick={tick_ms:.1}");
+    let go_ms = (t3 - t2).as_secs_f64() * 1000.0;
+    let tick_ms = (t4 - t3).as_secs_f64() * 1000.0;
+    // A packaged UE launch detaches the process's std handles, so this reaches
+    // the file sink (`BENILLA_MEMLOG`) and not stderr: a 200-470 ms call here is
+    // the mine's fps dip and the split names which block pays it.
+    if total_ms > 30.0 {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        crate::mem_count::log(&format!(
+            "bn_tick: total={total_ms:.1} pre={} kit={} mount={} body={} ding={} tp={} tiles={tiles_ms:.1} wmo={wmo_ms:.1} go={go_ms:.1} mover={tick_ms:.1}\n",
+            ms(t_pre),
+            ms(t_kit - t_pre),
+            ms(t_mount - t_kit),
+            ms(t_body - t_mount),
+            ms(t_ding - t_body),
+            u32::from(teleported),
+        ));
     }
     let s = p.state();
     unsafe {
         *out = s;
     }
+    check_area_triggers(w);
     1
 }
 
 /// Current pose without stepping `dt`.
 #[no_mangle]
 pub extern "C" fn bn_player_state(world: *const BnWorld, out: *mut BnPlayerState) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -5610,6 +6758,7 @@ pub extern "C" fn bn_player_collision_probe(
     out: *mut f32,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() || out.is_null() || cap < 18 {
         return 0;
     }
@@ -5689,6 +6838,7 @@ pub extern "C" fn bn_player_collision_probe(
 /// Writes nothing into the player and no movement decision reads it.
 #[no_mangle]
 pub extern "C" fn bn_player_penetration(world: *const BnWorld, out: *mut f32, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() || out.is_null() || cap < 10 {
         return 0;
     }
@@ -5760,6 +6910,7 @@ pub extern "C" fn bn_player_penetration(world: *const BnWorld, out: *mut f32, ca
 /// when a player exists. No movement rule reads this.
 #[no_mangle]
 pub extern "C" fn bn_player_ui_release(world: *mut BnWorld) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     let Some(p) = player_mut(world) else { return 0 };
     p.ui_input = None;
     p.ui_walk = None;
@@ -5780,6 +6931,7 @@ pub extern "C" fn bn_player_collision_model(
     name: *mut u8,
     name_cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -5825,6 +6977,7 @@ pub extern "C" fn bn_player_collision_model(
 /// cull's seed races this against the building floor (`0x6822a2`).
 #[no_mangle]
 pub extern "C" fn bn_terrain_wow_z(world: *const BnWorld, x: f32, y: f32) -> f32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() {
         return f32::NAN;
     }
@@ -5847,6 +7000,7 @@ pub extern "C" fn bn_liquid_at(
     z: f32,
     out: *mut f32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -5877,19 +7031,31 @@ pub extern "C" fn bn_liquid_at(
 /// server's Z rather than falling to the ground under the building.
 #[no_mangle]
 pub extern "C" fn bn_ground_clamp_z(world: *const BnWorld, x: f32, y: f32, seat_z: f32) -> f32 {
+    checked_ground_clamp(world, x, y, seat_z, 1.0 / 36.0)
+}
+
+// Spawn takes the creature step-up once; idle casts retain the reference's 1/36 yd band.
+#[no_mangle]
+pub extern "C" fn bn_ground_clamp_spawn_z(
+    world: *const BnWorld,
+    x: f32,
+    y: f32,
+    seat_z: f32,
+) -> f32 {
+    checked_ground_clamp(world, x, y, seat_z, CREATURE_STEP_UP_HEIGHT)
+}
+
+fn checked_ground_clamp(world: *const BnWorld, x: f32, y: f32, seat_z: f32, up_band: f32) -> f32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     if world.is_null() || !seat_z.is_finite() {
         return f32::NAN;
     }
     let w = unsafe { &*world };
     w.player
         .as_ref()
-        // The WMO fold is incremental, so until the tile under this spot is
-        // whole the cast sees only the slices that have landed and can seat a
-        // creature on a lower terrace than its own floor. The reference has the
-        // full set before it draws the body; the honest answer here is "no
-        // floor yet", which leaves the host on the server's Z.
         .filter(|p| !p.floors_folding(x, y))
-        .and_then(|p| ground_clamp(p, x, y, seat_z))
+        .and_then(|p| p.ground(x, y, seat_z + up_band).map(|(z, _)| z))
+        .filter(|&z| z >= seat_z - 4.0)
         .unwrap_or(f32::NAN)
 }
 
@@ -5917,6 +7083,18 @@ pub(crate) fn clamped_feet(p: &Player, pos: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wmo_local_saturates_extreme_grid_inputs() {
+        assert_eq!(
+            TileCol::wmo_local(i32::MIN, i32::MIN, f32::MAX, f32::MAX),
+            (i32::MIN, i32::MIN)
+        );
+        assert_eq!(
+            TileCol::wmo_local(i32::MAX, i32::MAX, f32::MIN, f32::MIN),
+            (i32::MAX, i32::MAX)
+        );
+    }
 
     /// A player with one vertical wall at x = -8800 spanning y -810..-790,
     /// 4 yd tall.
@@ -6763,6 +7941,89 @@ mod tests {
         assert!(p.yaw.abs() < 1.0e-6, "the aim stays put");
         assert!(p.model_yaw.abs() < 1.0e-6);
         assert!((p.cam_yaw - 100.0 * LOOK_SENSITIVITY).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn a_seated_drag_orbits_the_camera_alone() {
+        // `0x5145e0`: the mouse hands the facing to the body only when the body stands.
+        let mut p = Player::new("Azeroth", -8800.0, -800.0);
+        p.server_stand = 1;
+        p.look(100.0, 0.0, true);
+        assert!(p.yaw.abs() < 1.0e-6, "a seated body keeps its facing");
+        assert!(p.model_yaw.abs() < 1.0e-6);
+        assert!(
+            (p.cam_yaw - 100.0 * LOOK_SENSITIVITY).abs() < 1.0e-5,
+            "the camera still orbits"
+        );
+        assert!(!p.pose_stand_snap, "an orbit does not owe a hand-back");
+    }
+
+    #[test]
+    fn standing_hands_the_orbit_back_as_a_snap() {
+        // `0x5103e0`: the seated orbit is committed whole at the next motion sample, not replayed
+        // as the deltas the body was not allowed to take.
+        let mut p = Player::new("Azeroth", -8800.0, -800.0);
+        p.server_stand = 1;
+        p.pose_prev = 1;
+        p.look(90.0 / LOOK_SENSITIVITY, 0.0, true);
+        let cam = p.cam_yaw;
+        p.server_stand = 0;
+        p.bracket_posture(0.1);
+        assert!(
+            p.pose_stand_snap,
+            "the body left a posture under the camera"
+        );
+        p.look(0.0, 0.0, true);
+        assert!(
+            (p.yaw - wrap_pi(-cam)).abs() < 1.0e-5,
+            "the aim takes the camera's facing"
+        );
+        assert!((p.cam_yaw - cam).abs() < 1.0e-5, "the camera does not jump");
+        p.look(0.0, 0.0, true);
+        assert!(
+            (p.yaw - wrap_pi(-cam)).abs() < 1.0e-5,
+            "the hand-back is one sample"
+        );
+    }
+
+    #[test]
+    fn sitting_brackets_its_loop_by_the_get_down_clip() {
+        // benilla-app's `Mode::Entering`: the one-shot holds until the model's own clip ends.
+        let mut p = Player::new("Azeroth", -8800.0, -800.0);
+        p.pose_clips[Player::pose_clip_slot(1).unwrap()] = 1.0;
+        p.stand_pending = Some(1);
+        p.bracket_posture(0.5);
+        assert_eq!(p.pose_anim, u32::from(benilla_app::posture_enter_anim(1)));
+        assert_eq!(p.anim(), 96, "SitDown plays over the seat");
+        p.bracket_posture(0.5);
+        assert_eq!(p.pose_anim, 0, "the authored clip has run out");
+        assert_eq!(p.anim(), u32::from(benilla_app::posture_loop_anim(1)));
+    }
+
+    #[test]
+    fn standing_brackets_the_gait_by_the_get_up_clip() {
+        let mut p = Player::new("Azeroth", -8800.0, -800.0);
+        p.server_stand = 1;
+        p.pose_prev = 1;
+        p.pose_clips[Player::pose_clip_slot(1).unwrap() + 1] = 0.5;
+        p.server_stand = 0;
+        p.bracket_posture(0.25);
+        assert_eq!(p.pose_anim, u32::from(benilla_app::posture_exit_anim(1)));
+        assert_eq!(p.anim(), 98, "SitUp plays on the feet");
+        p.bracket_posture(0.25);
+        assert_eq!(p.pose_anim, 0);
+        assert_ne!(p.anim(), 98, "and the standing pick takes over");
+    }
+
+    #[test]
+    fn an_unauthored_posture_clip_takes_the_loop_at_once() {
+        // The ownership test (`0x711960`) misses on a model without the clip: the bracket does not
+        // hold a sequence the body cannot show.
+        let mut p = Player::new("Azeroth", -8800.0, -800.0);
+        p.stand_pending = Some(1);
+        p.bracket_posture(0.1);
+        assert_eq!(p.pose_anim, 0);
+        assert_eq!(p.anim(), u32::from(benilla_app::posture_loop_anim(1)));
     }
 
     #[test]
@@ -11592,6 +12853,7 @@ mod tests {
 /// 0 = 本文件的自写求解。返回设置后生效的值。
 #[no_mangle]
 pub extern "C" fn bn_player_collision_solver(mode: i32) -> i32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
     COLLISION_SOLVER.store(mode != 0, Ordering::Relaxed);
     i32::from(collision_solver_on())
 }

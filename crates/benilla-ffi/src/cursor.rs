@@ -147,8 +147,8 @@ const UNIT_FLAG_NOT_SELECTABLE: u32 = 1 << 25;
 const UNIT_FLAG_PACIFIED: u32 = 0x0002_0000;
 
 /// NPC-service range, squared: gray beyond 5.5556 yd (`0xb4b32c`, checked boundary-inclusive at
-/// `0x482320`).
-const SERVICE_RANGE_SQ: f32 = 30.864;
+/// `0x482320`). The click's own gate (`0x5f0130`) reads the same `0xc4c28c`.
+pub(crate) const SERVICE_RANGE_SQ: f32 = 30.864;
 /// Attack's range, squared: gray beyond a fixed 10.45 yd (`0x80447c`, checked at `0x4826a7`), not
 /// the melee reach.
 const ATTACK_RANGE_SQ: f32 = 109.2025;
@@ -359,8 +359,9 @@ fn player_attack_legs(own: &ObjectFields) -> bool {
 }
 
 /// Centre-to-centre distance, squared, in yards: the classifier measures the way the reference
-/// does, between the two bodies' own positions.
-fn dist_sq(from: [f32; 3], to: [f32; 3]) -> f32 {
+/// does, between the two bodies' own positions. The click's talk gate (`0x5f0130`) measures the
+/// same pair with the same sum.
+pub(crate) fn dist_sq(from: [f32; 3], to: [f32; 3]) -> f32 {
     let dx = from[0] - to[0];
     let dy = from[1] - to[1];
     let dz = from[2] - to[2];

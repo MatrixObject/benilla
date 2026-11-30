@@ -156,6 +156,13 @@ fn main() {
             cworld,
             cpath.as_ptr(),
             t,
+            0,
+            0.0,
+            0,
+            0,
+            0.0,
+            0.0,
+            0.0,
             buf.as_mut_ptr(),
             buf.len() as u32,
         );

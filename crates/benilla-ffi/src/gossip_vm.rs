@@ -80,6 +80,11 @@ impl GossipState {
         self.quests = quests;
         self.greeting = None;
         if text_id == 0 {
+            // `DBCache::Get` never queries id 0, and `0x4e2010` writes an empty greeting and
+            // fires `GOSSIP_SHOW` all the same: a plain vendor or trainer has no
+            // `npc_gossip_textid` row and its menu shows with a blank greeting. Latching it as
+            // pending would hold the text gate shut forever and the frame would never appear.
+            self.greeting = Some(String::new());
             return false;
         }
         if self.records.contains_key(&text_id) {
@@ -220,12 +225,6 @@ pub(crate) fn close_out_of_range() -> bool {
     far
 }
 
-/// Our own name is the greeting's `$N`; the reference substitutes it client-side, and this crate
-/// has no macro engine, so the one macro every 1.12 greeting uses is expanded here.
-fn expand_name(text: &str, name: &str) -> String {
-    text.replace("$N", name)
-}
-
 /// `SMSG_GOSSIP_MESSAGE`. `gender` is the NPC's `UNIT_FIELD_BYTES_0` byte 2; a guid that is not a
 /// streamed unit reads 0, which is the male column. Returns whether the caller owes the text query.
 pub(crate) fn open(
@@ -305,13 +304,18 @@ pub(crate) fn feed(script: &mut UiScript) -> bool {
         // A menu with no greeting and no query out: nothing to show.
         None => return changed,
     };
-    if fresh.greeting.contains("$N") {
-        let names = crate::net::ui_names();
-        let player = names
-            .get(&crate::net::ui_self_guid())
-            .cloned()
-            .unwrap_or_default();
-        fresh.greeting = expand_name(&fresh.greeting, &player);
+    if fresh.greeting.contains('$') {
+        fresh.greeting = crate::npc_text::substitute(&fresh.greeting);
+    }
+    for o in &mut fresh.options {
+        if o.label.contains('$') {
+            o.label = crate::npc_text::substitute(&o.label);
+        }
+    }
+    for q in &mut fresh.quests {
+        if q.title.contains('$') {
+            q.title = crate::npc_text::substitute(&q.title);
+        }
     }
     let npc_name = crate::net::ui_creature_name(st.npc);
     if st.shown.as_ref() == Some(&fresh) && st.shown_name == npc_name {

@@ -93,6 +93,7 @@ pub extern "C" fn bn_unit_held_item(
     out_texture: *mut c_char,
     texture_cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || display_id == 0 {
         return 0;
     }

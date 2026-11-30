@@ -42,14 +42,20 @@ pub struct BnParticleQuad {
     pub spin: f32,
     /// (texture x raw blend) group index; see bn_model_particle_group.
     pub group: u32,
+    /// The tail streak's offset from the centre, in the same model-space UE axes and units as
+    /// `x/y/z`. All zero draws the camera-facing square; a tail emitter (`head_tail` 1 or 2)
+    /// writes the streak `|velocity| * tail_time` long behind the particle's motion (`0x7b3041`).
+    pub tx: f32,
+    pub ty: f32,
+    pub tz: f32,
 }
 
 struct ParticleModel {
     defs: Vec<ParticleEmitterDef>,
     /// Per emitter: index into `groups`; None = no texture, not drawn.
     group_of: Vec<Option<u32>>,
-    /// Deduped (BLP path as authored, raw blend) pairs.
-    groups: Vec<(String, u8)>,
+    /// Deduped (BLP path, raw blend, emitter no-fog flag) groups.
+    groups: Vec<(String, u8, bool)>,
     /// Skeleton: emitters ride a bone joint (the client parents each emitter
     /// to `rig.anchor(bone)`), so their local cloud is posed by that joint.
     bones: Vec<crate::BnBone>,
@@ -104,14 +110,14 @@ fn load(w: &BnWorld, path: &str) -> Option<Arc<ParticleModel>> {
                 }
             })
             .collect();
-        let mut groups: Vec<(String, u8)> = Vec::new();
+        let mut groups: Vec<(String, u8, bool)> = Vec::new();
         let mut group_of = Vec::with_capacity(defs.len());
         for (i, d) in defs.iter().enumerate() {
             let Some(tex) = d.texture.as_ref() else {
                 group_of.push(None);
                 continue;
             };
-            let key = (tex.clone(), raw_blend[i]);
+            let key = (tex.clone(), raw_blend[i], d.flags & 0x8 != 0);
             let g = match groups.iter().position(|x| *x == key) {
                 Some(g) => g as u32,
                 None => {
@@ -288,6 +294,17 @@ fn integrate(p0: [f32; 3], v0: [f32; 3], g: f32, drag: f32, t: f32) -> [f32; 3] 
     ]
 }
 
+/// The velocity the same closed form differentiates to: `v += g·dt` then
+/// `v -= min(dt·drag,1)·v` per frame (`0x7b2680`), drag as exponential decay.
+fn velocity(v0: [f32; 3], g: f32, drag: f32, t: f32) -> [f32; 3] {
+    if drag.abs() < 1e-4 {
+        return [v0[0], v0[1], v0[2] - g * t];
+    }
+    let decay = (-drag * t).exp();
+    let gd = -g / drag;
+    [v0[0] * decay, v0[1] * decay, (v0[2] - gd) * decay + gd]
+}
+
 /// Pose by a `crate::bone_matrix_at` row-major 3x4: a point takes the translation row, a
 /// vector only the rotation-and-scale 3x3, which is how the reference turns a birth velocity
 /// through the emitter matrix without dragging its origin along.
@@ -336,6 +353,7 @@ pub extern "C" fn bn_model_particle_group_count(
     world: *const BnWorld,
     model_path: *const c_char,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -357,6 +375,7 @@ pub extern "C" fn bn_model_particle_group(
     out: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
     if world.is_null() || model_path.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
@@ -365,7 +384,7 @@ pub extern "C" fn bn_model_particle_group(
     };
     let w = unsafe { &*world };
     let Some(m) = load(w, p) else { return 0 };
-    let Some((tex, raw)) = m.groups.get(g as usize) else {
+    let Some((tex, raw, _)) = m.groups.get(g as usize) else {
         return 0;
     };
     if !blend.is_null() {
@@ -382,17 +401,57 @@ pub extern "C" fn bn_model_particle_group(
     n as u32
 }
 
+#[no_mangle]
+pub extern "C" fn bn_model_particle_group_no_fog(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    g: u32,
+    out_no_fog: *mut u32,
+) -> u32 {
+    if world.is_null() || model_path.is_null() || out_no_fog.is_null() {
+        return 0;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return 0;
+    };
+    let w = unsafe { &*world };
+    let Some(m) = load(w, p) else { return 0 };
+    let Some((_, _, no_fog)) = m.groups.get(g as usize) else {
+        return 0;
+    };
+    unsafe { *out_no_fog = u32::from(*no_fog) };
+    1
+}
+
 /// Fill `out` with this model's particle quads at `time_ms` (model space, UE
 /// axes). Answers the total count when `out` is null or `cap` is 0, so the host
 /// can size its buffer first.
+///
+/// `anim_idx` / `anim_time_ms` are the animation the host is drawing this model
+/// with; an emitter rides a joint of that pose. Left at 0 they fall back to the
+/// model's first clip at the particle clock, which is right for a static doodad
+/// and wrong for a creature: its candle flame parked at the Stand-pose hand
+/// while the body ran.
+///
+/// `overlay_*` and `twist_*` are the same upper-body layer and strafe
+/// counter-twist the skinning pass composes. A swing lives only in the overlay,
+/// so without them the flame rides the running arm but never the attack.
 #[no_mangle]
 pub extern "C" fn bn_model_particles(
     world: *const BnWorld,
     model_path: *const c_char,
     time_ms: f32,
+    anim_idx: u32,
+    anim_time_ms: f32,
+    overlay_anim: u32,
+    overlay_ms: u32,
+    overlay_weight: f32,
+    twist_spine: f32,
+    twist_head: f32,
     out: *mut BnParticleQuad,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -429,18 +488,49 @@ pub extern "C" fn bn_model_particles(
         // cloud rides the bone. Sampling the wrong one is what made the login booth's embers
         // clump on the statues instead of hanging in the air they were born into.
         let anchored = !def.model_space();
+        // The joint as the host draws it: the live clip at `ms` (a model clock,
+        // so a birth `age` ago is the pose `age` ago), or, with no clip given,
+        // the model's first sequence at the absolute clock as before.
+        let live = anim_time_ms > 0.0;
+        let posed = overlay_weight > 0.0 || twist_spine != 0.0 || twist_head != 0.0;
         let joint_at = |ms: u32| -> Option<crate::BnMat4> {
             if def.bone == u16::MAX || def.bone as usize >= m.bones.len() {
                 return None;
             }
-            Some(crate::bone_matrix_at(
+            let back = ms.saturating_sub(time_ms.max(0.0) as u32);
+            let pose_ms = if live {
+                (anim_time_ms.max(0.0) as u32).saturating_sub(back)
+            } else {
+                ms
+            };
+            if !posed {
+                return Some(crate::bone_matrix_at(
+                    &m.bones,
+                    anim_idx as usize,
+                    pose_ms,
+                    pose_ms,
+                    &[],
+                    def.bone as usize,
+                ));
+            }
+            // The body the host actually draws: the swing's overlay over the upper-body
+            // subtree and the strafe counter-twist, composed exactly as the skinning pass
+            // composes them. The candle rides a bone under SpineLow, so a clip that lifts
+            // the hand only reaches the flame through this layer.
+            let mut mats = crate::masked_bone_matrices(
                 &m.bones,
-                0,
-                ms,
-                0,
                 &[],
-                def.bone as usize,
-            ))
+                (anim_idx as usize, pose_ms, pose_ms),
+                (
+                    overlay_anim as usize,
+                    overlay_ms.saturating_sub(back),
+                    overlay_ms.saturating_sub(back),
+                ),
+                overlay_weight,
+                &crate::upper_subtree(&m.bones, 4),
+            );
+            crate::twist_pose(&m.bones, &mut mats, twist_spine, twist_head);
+            mats.get(def.bone as usize).copied()
         };
         // The emitter's own clock when the model was posed at `ms` (negative ages clamp to the
         // first cycle, the same clock a looping clip replays).
@@ -448,11 +538,11 @@ pub extern "C" fn bn_model_particles(
             let s = (ms * 0.001).max(0.0);
             (s, f64::from(s))
         };
+        // A tail emitter writes a second quad (`CParticleEmitter2::WriteQuads`, flag 0x8): the
+        // streak behind the particle, `|velocity| * tail_time` long. `both` writes the square and
+        // the streak, four vertices each (`m_vertsPerParticle` is 4 per head or tail).
+        let nquads = if def.head_tail == 2 { 2 } else { 1 };
         for k in 0..count {
-            total += 1;
-            if out.is_null() || written >= cap {
-                continue;
-            }
             let cycles = time_s / life + k as f32 / count as f32;
             let epoch = cycles.floor() as u32;
             let u_age = (cycles - cycles.floor()).clamp(0.0, 1.0);
@@ -473,7 +563,7 @@ pub extern "C" fn bn_model_particles(
             let v0 = [dir[0] * speed, dir[1] * speed, dir[2] * speed];
             let (p0x, p0y, p0z) = wow_vec_to_ue(p0[0], p0[1], p0[2]);
             let (vx0, vy0, vz0) = wow_vec_to_ue(v0[0], v0[1], v0[2]);
-            let (local, joint) = if anchored {
+            let (local, vel, joint) = if anchored {
                 let j = joint_at(birth_ms.max(0.0) as u32);
                 let (bx, by, bz) = match j {
                     Some(j) => pose(&j, p0x, p0y, p0z, true),
@@ -483,24 +573,31 @@ pub extern "C" fn bn_model_particles(
                     Some(j) => pose(&j, vx0, vy0, vz0, false),
                     None => (vx0, vy0, vz0),
                 };
+                // The streak runs along the velocity the integrator holds at this age, in the
+                // same space the position was integrated in.
+                let vel = velocity([ivx, ivy, ivz], g, def.drag, age);
                 (
                     integrate([bx, by, bz], [ivx, ivy, ivz], g, def.drag, age),
+                    vel,
                     None,
                 )
             } else {
                 let local = integrate([p0x, p0y, p0z], [vx0, vy0, vz0], g, def.drag, age);
-                (local, joint_at(time_ms.max(0.0) as u32))
+                let vel = velocity([vx0, vy0, vz0], g, def.drag, age);
+                (local, vel, joint_at(time_ms.max(0.0) as u32))
             };
 
             let ol = def.over_life.sample(u_age);
             let noise = twinkle_noise(def.twinkle_speed, age, rng & 0x7f);
             if def.twinkle_percent < 1.0 && noise > def.twinkle_percent {
-                total -= 1;
                 continue;
             }
             let half = ol.size * def.twinkle(noise);
             if half <= 0.0 {
-                total -= 1;
+                continue;
+            }
+            total += nquads;
+            if out.is_null() || written + nquads > cap {
                 continue;
             }
             let (u0, v0c, u1, v1c) = cell_uv(def, ol.head_cell);
@@ -513,26 +610,70 @@ pub extern "C" fn bn_model_particles(
                 Some(j) => pose(&j, local[0], local[1], local[2], true),
                 None => (local[0], local[1], local[2]),
             };
-            // SAFETY: written < cap, so this index is inside `out`.
+            // The tail's reach: `+0xb4`, capped at the distance actually travelled under file
+            // flag 0x400, so a young particle has a short streak rather than a full-length one.
+            let tail_t = if def.tail_time <= 0.0 || def.head_tail == 0 {
+                0.0
+            } else if def.tail_clamps_to_age() {
+                def.tail_time.min(age)
+            } else {
+                def.tail_time
+            };
+            let vmag = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+            let tmag = vmag * tail_t;
+            let (tvx, tvy, tvz) = if tmag > 0.0 {
+                let ul = vmag.max(1.0e-6);
+                let t = [vel[0] * tmag / ul, vel[1] * tmag / ul, vel[2] * tmag / ul];
+                match joint {
+                    Some(j) => {
+                        let (x, y, z) = pose(&j, t[0], t[1], t[2], false);
+                        (x, y, z)
+                    }
+                    None => (t[0], t[1], t[2]),
+                }
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let (tu0, tv0c, tu1, tv1c) = cell_uv(def, ol.tail_cell);
+            let quad = BnParticleQuad {
+                x: qx,
+                y: qy,
+                z: qz,
+                size: half,
+                r: ol.color[0],
+                g: ol.color[1],
+                b: ol.color[2],
+                a: ol.color[3],
+                u0,
+                v0: v0c,
+                u1,
+                v1: v1c,
+                spin,
+                group,
+                tx: 0.0,
+                ty: 0.0,
+                tz: 0.0,
+            };
+            // SAFETY: written + nquads <= cap, so both indices are inside `out`.
             unsafe {
-                *out.add(written as usize) = BnParticleQuad {
-                    x: qx,
-                    y: qy,
-                    z: qz,
-                    size: half,
-                    r: ol.color[0],
-                    g: ol.color[1],
-                    b: ol.color[2],
-                    a: ol.color[3],
-                    u0,
-                    v0: v0c,
-                    u1,
-                    v1: v1c,
-                    spin,
-                    group,
-                };
+                if def.head_tail != 1 {
+                    *out.add(written as usize) = quad;
+                    written += 1;
+                }
+                if def.head_tail != 0 {
+                    *out.add(written as usize) = BnParticleQuad {
+                        u0: tu0,
+                        v0: tv0c,
+                        u1: tu1,
+                        v1: tv1c,
+                        tx: tvx,
+                        ty: tvy,
+                        tz: tvz,
+                        ..quad
+                    };
+                    written += 1;
+                }
             }
-            written += 1;
         }
     }
     total

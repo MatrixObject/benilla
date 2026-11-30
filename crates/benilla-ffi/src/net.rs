@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use benilla_protocol::messages::opcode as MOVE_OP;
 use benilla_protocol::messages::{
-    AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, MonsterMoveFacing,
-    Object, ObjectFields, ObjectType, ServerPacket, BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS,
-    CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST,
+    AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, LevelUpInfo,
+    MonsterMoveFacing, Object, ObjectFields, ObjectType, ServerPacket, WhoRequest,
+    BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS, CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST,
 };
 // The client's own glue laws, read rather than re-typed: which dialog a realmd answer opens, which
 // address a logon dials, how long a realm-list query waits, and the status codes a failure names.
@@ -39,8 +39,11 @@ use benilla_app::{
 };
 // The server-authored path walk: benilla's own sampler, shared with the Bevy client.
 use benilla_protocol::motion::{monster_move_spline, Spline};
-use benilla_protocol::{Character, RealmInfo, WorldConnectEvent, WorldSession};
+use benilla_protocol::{Character, RealmInfo, SessionEvent, WorldConnectEvent, WorldSession};
 use benilla_ui::script::ScriptValue;
+
+#[path = "go_interact.rs"]
+mod go_interact;
 
 /// Stage codes returned by `bn_net_status`.
 pub const ST_IDLE: u32 = 0;
@@ -95,6 +98,17 @@ fn logon_failure(err: &anyhow::Error) -> Option<MenuFailure> {
         // No realmd byte at all: the link died, which is `on_failed`'s other arm. Read the dialog
         // from that law rather than naming a key here.
         None => logon_disconnect_dialog().map(|(which, key)| MenuFailure::Key(which, key)),
+    }
+}
+
+/// `SMSG_CHARACTER_LOGIN_FAILED`'s byte as the reference's status (`0x5aad70`, jump table
+/// `0x5aae08`): a 1-based index onto `0x3e 0x3f 0x40 0x42 0x43 0x44`, every other byte the default
+/// arm's `CHAR_LOGIN_FAILED` (`0x5aadf7`).
+fn char_login_status(result: u8) -> u8 {
+    match result {
+        1..=3 => 0x3d + result,
+        4..=6 => 0x3e + result,
+        _ => 0x41,
     }
 }
 
@@ -726,6 +740,24 @@ impl Default for BnNetVendor {
     }
 }
 
+/// The open trainer's list, as `SMSG_TRAINER_LIST` (`0x01B1`) left it: the reference keeps the
+/// reply in the client's trainer cache and the UI reads it through the verbs, so the window's
+/// state is exactly the answer — guid 0 is closed. Only the DLL's own feed reads it, so the rows
+/// stay the protocol's `Vec` rather than a fixed host-facing record.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BnNetTrainer {
+    /// The trainer's guid, 0 when no list is showing.
+    pub(crate) guid: u64,
+    /// `TrainerType`: 0 class, 1 mount, 2 tradeskill, 3 pet.
+    pub(crate) trainer_type: u32,
+    /// The answer's greeting line.
+    pub(crate) greeting: String,
+    /// The wire rows, in the answer's order.
+    pub(crate) services: Vec<benilla_protocol::messages::TrainerSpell>,
+    /// A list arrived and the feed has not yet run its per-list reset.
+    pub(crate) fresh_list: bool,
+}
+
 /// One selectable reward on a questgiver panel (`ItemDisplayInfo` id included
 /// so the host can paint the icon).
 #[repr(C)]
@@ -1027,6 +1059,7 @@ fn facing_bearing(from: [f32; 3], to: [f32; 3]) -> Option<f32> {
 /// faction or alive test is on this path.
 #[no_mangle]
 pub extern "C" fn bn_net_units_pump() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     use std::f32::consts::TAU;
     let sh = shared();
     let self_guid = sh.self_guid.load(Ordering::SeqCst);
@@ -1133,6 +1166,24 @@ fn apply_monster_move(
             if let Some(f) = face {
                 rec.facing = f;
             }
+            // `BN_SPLINE_TRACE=1` reports the server's gait inputs for every spline it installs,
+            // because the reference's moving-clip picker `0x5fd100` uses the *speed* (against
+            // twice the walk speed, `0x5fd224`) and this code decides on `run_mode` alone.
+            if std::env::var("BN_SPLINE_TRACE").is_ok() {
+                crate::mem_count::log(&format!(
+                    "bn_spline: guid={guid:#x} run={} fly={} dur={}ms n={} spd={:.2} gait={}\n",
+                    spline.run_mode,
+                    !spline.grounded,
+                    spline.duration.as_millis(),
+                    spline.points.len(),
+                    spline.speed(),
+                    if spline.speed() > 2.0 * VANILLA_WALK_SPEED {
+                        5
+                    } else {
+                        4
+                    },
+                ));
+            }
             rec.spline = Some(spline);
             // A wire pose overrides the local facing turn: the smoother re-seeds from it.
             rec.disp = None;
@@ -1155,6 +1206,92 @@ fn apply_monster_move(
             rec.disp = None;
         }
     }
+}
+
+/// A `SMSG_MONSTER_MOVE` naming our own guid: the server has taken over our body, so the path
+/// latches as the ride that `player.rs` samples every tick, and a stop owes its ack. The self
+/// record keeps the host's pose, so nothing here writes a unit.
+#[allow(clippy::too_many_arguments)]
+fn apply_self_monster_move(
+    path: &[[f32; 3]],
+    stop: bool,
+    spline_id: u32,
+    duration_ms: u32,
+    flying: bool,
+    run_mode: bool,
+    sh: &Shared,
+) {
+    let ride = monster_move_spline(
+        path.to_vec(),
+        spline_id,
+        stop,
+        duration_ms,
+        flying,
+        run_mode,
+        None,
+    );
+    let mut g = sh.self_ride.lock().unwrap_or_else(|e| e.into_inner());
+    *g = ride;
+    if stop {
+        // benilla-app's `SplineStopped`: the path is over, the body keeps the pose it holds and
+        // the ack for this id is owed.
+        *sh.ride_ack_owed.lock().unwrap_or_else(|e| e.into_inner()) = Some(spline_id);
+    }
+}
+
+/// One tick of a server-authored ride over our own body.
+pub(crate) struct SelfRide {
+    pub pos: [f32; 3],
+    /// The path tangent; `None` on a vertical segment, where the body keeps its heading.
+    pub facing: Option<f32>,
+    pub speed: f32,
+    /// The `FLYING` bit was clear: take Z from the surface, not the path.
+    pub grounded: bool,
+    /// Without `SPLINEFLAG_RUNMODE` the ride is a walk (`0x7c6ac2` → `SetRunMode`).
+    pub run_mode: bool,
+    /// The last report of a spline that ran out: the body lands on the endpoint and the ride ends.
+    pub finished: bool,
+    pub id: u32,
+}
+
+/// Sample the latched ride, `None` when our body is not on one. A finished spline leaves the
+/// latch and owes its `CMSG_MOVE_SPLINE_DONE`.
+pub(crate) fn sample_self_ride() -> Option<SelfRide> {
+    let sh = shared();
+    let mut g = sh.self_ride.lock().unwrap_or_else(|e| e.into_inner());
+    let spline = g.as_ref()?;
+    let now = std::time::Instant::now();
+    let (pos, facing, _) = spline.sample(now);
+    let finished = !spline.running(now);
+    let ride = SelfRide {
+        pos,
+        facing,
+        speed: spline.speed(),
+        grounded: spline.grounded,
+        run_mode: spline.run_mode,
+        finished,
+        id: spline.id,
+    };
+    if finished {
+        let id = spline.id;
+        *g = None;
+        *sh.ride_ack_owed.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    }
+    Some(ride)
+}
+
+/// With no ride under the body (a logout, a map change, the teleport that lands us elsewhere):
+/// neither the path nor an owed ack may follow into the next session.
+pub(crate) fn clear_self_ride() {
+    let sh = shared();
+    *sh.self_ride.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *sh.ride_ack_owed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The spline id whose `CMSG_MOVE_SPLINE_DONE` the session thread owes.
+fn take_ride_ack(sh: &Shared) -> Option<u32> {
+    let mut g = sh.ride_ack_owed.lock().unwrap_or_else(|e| e.into_inner());
+    g.take()
 }
 
 /// Commands the game thread hands to the session thread.
@@ -1182,6 +1319,8 @@ pub(crate) enum Cmd {
     Repop,
     /// `CMSG_RECLAIM_CORPSE`: come back at the corpse (the corpse guid is ignored).
     ReclaimCorpse(u64),
+    /// `CMSG_CORPSE_QUERY`: ask where our corpse lies (`0x491f50`), answered by the same opcode.
+    CorpseQuery,
     /// `CMSG_RESURRECT_RESPONSE`: answer a resurrection offer.
     ResurrectResponse {
         caster: u64,
@@ -1196,6 +1335,29 @@ pub(crate) enum Cmd {
         npc: u64,
         index: u32,
     },
+    BattlefieldList {
+        map_id: u32,
+    },
+    BattlemasterJoin {
+        battlemaster: u64,
+        map_id: u32,
+        instance_id: u32,
+        as_group: bool,
+    },
+    BattlefieldJoin {
+        map_id: u32,
+        instance_id: u32,
+        as_group: bool,
+    },
+    BattlefieldStatusRequest,
+    BattlefieldPort {
+        map_id: u32,
+        accept: bool,
+    },
+    /// `CMSG_BANKER_ACTIVATE`: ask the banker for the vault window.
+    BankerActivate(u64),
+    /// `CMSG_BUY_BANK_SLOT`: buy one more bag slot at the open banker.
+    BuyBankSlot(u64),
     /// `CMSG_NPC_TEXT_QUERY`: the greeting a gossip menu's `text_id` was latched on.
     NpcTextQuery {
         text_id: u32,
@@ -1217,6 +1379,11 @@ pub(crate) enum Cmd {
     },
     /// `CMSG_SET_ACTIONBAR_TOGGLES`.
     ActionBarToggles(u8),
+    /// `CMSG_STANDSTATECHANGE`: the posture the body volunteered (`0x5ed430`'s send at
+    /// `0x5ed501`) — 0 stand, 1 sit, 3 sleep, 8 kneel.
+    StandStateChange {
+        state: u32,
+    },
     /// `CMSG_TOGGLE_PVP`.
     TogglePvp,
     /// `CMSG_TOGGLE_HELM`.
@@ -1235,6 +1402,15 @@ pub(crate) enum Cmd {
         kind: u32,
         target: Option<String>,
         msg: String,
+    },
+    Channel(benilla_ui::script::ChannelCommand),
+    RandomRoll {
+        min: u32,
+        max: u32,
+    },
+    TextEmote {
+        text_id: u32,
+        target: u64,
     },
     /// `CMSG_QUESTGIVER_HELLO`: the quest menu of a unit flagged QUESTGIVER.
     GiverHello(u64),
@@ -1259,6 +1435,8 @@ pub(crate) enum Cmd {
         reward: u32,
     },
     GameObjUse(u64),
+    /// `CMSG_AREATRIGGER`: the client entered an `AreaTrigger.dbc` volume.
+    AreaTrigger(u32),
     QuestAccept {
         npc: u64,
         quest: u32,
@@ -1282,6 +1460,7 @@ pub(crate) enum Cmd {
         bag: u8,
         slot: u8,
         spell: u8,
+        target: u64,
     },
     /// Auto-equip the item at this wire position. Sent as `CMSG_AUTOEQUIP_ITEM`'s equivalent swap
     /// (see the dispatch arm): this server refuses that packet, so the destination is picked here.
@@ -1336,6 +1515,48 @@ pub(crate) enum Cmd {
     GroupDecline,
     /// `CMSG_GROUP_DISBAND`: leave or disband our group.
     GroupDisband,
+    /// `CMSG_GROUP_SET_LEADER`: hand leadership to a roster member.
+    GroupSetLeader(u64),
+    /// `CMSG_INSPECT`: inspect a player's public equipment view.
+    Inspect(u64),
+    FriendListRequest,
+    AddFriend {
+        name: String,
+    },
+    SetLookingForGroup {
+        slots: [u32; 3],
+        comment: String,
+    },
+    LfgQuery {
+        criterion: u32,
+        class: u32,
+    },
+    DelFriend {
+        guid: u64,
+    },
+    AddIgnore {
+        name: String,
+    },
+    DelIgnore {
+        guid: u64,
+    },
+    ChatIgnored {
+        guid: u64,
+    },
+    Who {
+        request: Box<WhoRequest>,
+    },
+    NameQuery {
+        guid: u64,
+    },
+    /// `CMSG_TRAINER_LIST`: refresh a trainer's service list. The window itself opens off the
+    /// gossip option, so the only verbs are the list and the buy.
+    TrainerList(u64),
+    /// `CMSG_TRAINER_BUY_SPELL`: learn the wire service spell from the trainer.
+    TrainerBuySpell {
+        trainer: u64,
+        spell_id: u32,
+    },
     /// `CMSG_LIST_INVENTORY`: open a vendor's stock list.
     VendorList(u64),
     /// `CMSG_BUY_ITEM`: buy `count` stacks of the template entry from the vendor.
@@ -1424,6 +1645,8 @@ enum WorldExit {
     Closed,
     /// `SMSG_LOGOUT_COMPLETE`: back at the character park on the same socket.
     LoggedOut,
+    /// `SMSG_CHARACTER_LOGIN_FAILED`: the server rejected entering this character.
+    LoginRefused(u8),
 }
 
 /// The logout answers owed to the UI tick, in wire order. A cancel can land in its
@@ -1497,6 +1720,14 @@ struct Shared {
     /// The guid handed to `player_login`; `UpdateObject` entries for it feed
     /// `player`.
     self_guid: AtomicU64,
+    /// Server map id from the login/worldport packet; `u32::MAX` means no world yet.
+    map_id: AtomicU32,
+    /// The conversation's NPC: the reference's interaction cell `[0xb4e2d0]`, which the `npc`
+    /// token reads and a portrait-bound frame therefore paints. Every window that talks to a
+    /// creature writes it — the gossip menu, the quest panels, a vendor's list — and the gossip's
+    /// own close does not clear it, because the merchant window opens behind that close and still
+    /// calls `SetPortraitTexture(..., "NPC")`.
+    interaction_npc: AtomicU64,
     /// 0 = mover claim still pending, 1 = set_active_mover + worldport_ack sent.
     /// Only flips to 1 once the server has streamed our own UpdateObject
     /// (apply_object checks); claiming before that is discarded by vmangos.
@@ -1535,6 +1766,9 @@ struct Shared {
     quest_asked: Mutex<HashSet<u32>>,
     /// The spell book (learned ids, in `SMSG_INITIAL_SPELLS` order).
     spells: Mutex<Vec<u32>>,
+    /// GameObject template lock ids, keyed by entry.
+    go_templates: Mutex<HashMap<u32, u32>>,
+    go_asked: Mutex<std::collections::HashSet<u32>>,
     /// Occupied action-bar slots: (slot, kind, action).
     actions: Mutex<Vec<(u8, u8, u32)>>,
     /// Casts in flight by caster guid (self included), from SPELL_START until
@@ -1544,6 +1778,10 @@ struct Shared {
     /// plays the spell's cast kit as a one-shot (`0x60f34c`,
     /// `creature_anim::route_cast_visuals`), which releasing the hold cannot.
     self_cast_release: Mutex<Option<u32>>,
+    /// Our own spell at its START, whatever its cast time: the kit is armed by the
+    /// wire, not by the cast bar, because `0x6e7700` plays a kit for an instant
+    /// cast too. Taken once by the player tick.
+    self_cast_arm: Mutex<Option<u32>>,
     /// Creature templates from `SMSG_CREATURE_QUERY_RESPONSE`, keyed by entry:
     /// name, rank (elite/boss) and creature type - the target frame's data.
     creatures: Mutex<HashMap<u32, CreatureTemplateLite>>,
@@ -1557,6 +1795,12 @@ struct Shared {
     party: Mutex<BnNetParty>,
     /// The open vendor/shop window (`SMSG_LIST_INVENTORY`.. closed).
     vendor: Mutex<BnNetVendor>,
+    /// `SMSG_SHOW_BANK`'s banker, cleared when the stock bank frame closes.
+    banker: Mutex<Option<u64>>,
+    /// `SMSG_BUY_BANK_SLOT_RESULT` codes awaiting the UI message pass.
+    bank_errors: Mutex<VecDeque<u32>>,
+    /// The open trainer's list (`SMSG_TRAINER_LIST`.. closed), read only by the DLL's own feed.
+    trainer: Mutex<BnNetTrainer>,
     /// The account's `CMD_REALM_LIST` rows; the host's server picker reads
     /// these, and `bn_net_realm_pick` world-connects on the chosen one.
     realms: Mutex<Vec<RealmInfo>>,
@@ -1602,6 +1846,11 @@ struct Shared {
     names: Mutex<HashMap<u64, String>>,
     /// Player guids a `CMSG_NAME_QUERY` was already sent for.
     names_asked: Mutex<HashSet<u64>>,
+    social_events: Mutex<VecDeque<SessionEvent>>,
+    ignored: Mutex<HashSet<u64>>,
+    emotes: Mutex<Option<std::sync::Arc<benilla_formats::EmoteSoundCatalog>>>,
+    emote_texts: Mutex<Option<std::sync::Arc<benilla_formats::EmoteTextCatalog>>>,
+    text_emotes: Mutex<VecDeque<crate::chat_vm::PendingTextEmote>>,
     /// A wire event waiting to be fired on the UI tick: a `CHAT_MSG_*` line, or one of the
     /// error-frame messages, which are the same shape — an event name and its arguments.
     chat_events: Mutex<VecDeque<(String, Vec<ScriptValue>)>>,
@@ -1609,6 +1858,20 @@ struct Shared {
     /// stock `UI_ERROR_MESSAGE` line (`DisplayError` `0x496720`). Queued because the Lua VM lives
     /// on the UI thread and the string is read from the player's own `GlobalStrings`.
     inv_fails: Mutex<VecDeque<u8>>,
+    /// `SMSG_CAST_FAILED` refusals waiting for the UI tick, which resolves the reason through the
+    /// app's cast-failure table (`benilla-app/src/ui_action/cast_fail.rs`) and fires the stock
+    /// `UI_ERROR_MESSAGE` line. Queued for the same reason as `inv_fails`.
+    cast_fails: Mutex<VecDeque<(u32, u8, Option<u32>)>>,
+    /// `SMSG_SPELL_GO` hits awaiting the impact leg, which reads `Spell.dbc` on the UI tick.
+    spell_hits: Mutex<VecDeque<(u32, u64)>>,
+    /// `SMSG_SPELL_START` for a caster that is not us, awaiting its precast kit: `0x6e7700` hands
+    /// every caster to `0x6ec220`, so a boss's wind-up shows the same effect models we do.
+    precast_kits: Mutex<VecDeque<(u64, u32)>>,
+    /// `SMSG_SPELL_GO` for a caster that is not us, awaiting its cast kit (`0x6e807b`): the clip
+    /// the caster plays and the effect models that kit spawns.
+    release_kits: Mutex<VecDeque<(u64, u32)>>,
+    /// `SMSG_SPELL_GO`'s hit list awaiting each victim's impact kit (`0x6e8bf0`). `Spell.dbc`
+    /// gates it: an instant spell impacts now, a missile's impact waits for the missile.
     /// The logout answers waiting for the UI tick, which owns the Lua VM: the events the
     /// stock CAMP and QUIT dialogs hang off and the refusal line, whose text comes from the
     /// player's own `GlobalStrings`.
@@ -1629,8 +1892,13 @@ struct Shared {
     /// The spirit healer asking to confirm the XP loss
     /// (`SMSG_SPIRIT_HEALER_CONFIRM`), 0 when none.
     spirit_healer: AtomicU64,
+    /// Bumped per `SMSG_SPIRIT_HEALER_CONFIRM`: the confirm announces per message, so a
+    /// cancelled dialog returns on the next one (`0x5ed420` into `SpiritHealerDialog` `0x5df730`).
+    spirit_confirm: AtomicU32,
     /// `SMSG_CORPSE_RECLAIM_DELAY` in ms, 0 until the server sends one.
     corpse_delay_ms: AtomicU32,
+    /// The `MSG_CORPSE_QUERY` answer, held only while a ghost (`0xb4e284`-`0xb4e320`).
+    corpse: Mutex<Option<UiCorpse>>,
     /// Whether our own guid is in melee auto-attack, from
     /// `SMSG_ATTACKSTART`/`SMSG_ATTACKSTOP`.
     self_attacking: AtomicU32,
@@ -1652,6 +1920,14 @@ struct Shared {
     /// re-reads the armed main hand at each swing; the weapon cannot change
     /// without an equip, which stops and restarts the attack latch.
     self_swing_anim: AtomicU32,
+    /// `SMSG_STANDSTATE_UPDATE`'s byte, held for the body thread to apply as the
+    /// reference's `0x603e50` does: 0 is no update, else the stand state plus one.
+    stand_state_update: AtomicU32,
+    /// The `SMSG_LEVELUP_INFO` gains, parked by the level they reached and taken by the
+    /// `UNIT_FIELD_LEVEL` edge that fires `PLAYER_LEVEL_UP`: the packet and the descriptor update
+    /// are separate sends, in either order (`0x5e38c0`). The talent-point argument is not on the
+    /// wire, it is `(level >= 10)` (`0x5e407c`), as benilla-app's `combat_log::text::level_up` reads it.
+    level_up_gains: Mutex<Vec<(LevelUpInfo, u32)>>,
     /// The last `SMSG_QUESTGIVER_STATUS` per NPC guid: the overhead `!`/`?` the marker lane
     /// draws. The server only ever answers a query (`QuestHandler.cpp:36-77`), so this holds the
     /// answer to the client's own ask, mirroring benilla's `QuestGiver` store.
@@ -1684,6 +1960,14 @@ struct Shared {
     /// waiting for the game thread's next `bn_player_tick` to snap the body. Taken
     /// once; `None` on an ordinary frame.
     self_teleport: Mutex<Option<([f32; 3], f32)>>,
+    /// A `SMSG_MONSTER_MOVE` naming our own guid: the server drives our body along its path
+    /// (Charge, a taxi landing, fear). benilla-app `player/server_ride.rs` gives that spline the
+    /// pose until it ends; `bn_player_tick` samples it every frame.
+    self_ride: Mutex<Option<Spline>>,
+    /// The `CMSG_MOVE_SPLINE_DONE` owed for the ride that just ended. vmangos drops every
+    /// movement packet until the ack carries its newest spline id (`MovementHandler.cpp:295`),
+    /// so an un-acked ride is what leaves the two coordinates disagreeing.
+    ride_ack_owed: Mutex<Option<u32>>,
     /// The server has told us where this session's character stands (its own
     /// create). Until then `last_pose` is the host's placeholder - after a
     /// character switch it still holds the previous body's feet - and must not
@@ -1737,6 +2021,12 @@ pub(crate) fn with_chars<R>(f: impl FnOnce(&[BnNetChar]) -> R) -> Option<R> {
     Some(f(&rows))
 }
 
+/// The server's current map id, or `None` before the first login/worldport packet.
+pub(crate) fn current_map_id() -> Option<u32> {
+    let id = shared().map_id.load(Ordering::SeqCst);
+    (id != u32::MAX).then_some(id)
+}
+
 /// The world-state table's generation: bumped by every `SMSG_INIT_WORLD_STATES` and
 /// `SMSG_UPDATE_WORLD_STATE`, the edge the world map's landmark sources rebuild on.
 pub(crate) fn world_state_epoch() -> u64 {
@@ -1780,6 +2070,8 @@ fn shared() -> &'static Shared {
     SHARED.get_or_init(|| Shared {
         status: AtomicU32::new(ST_IDLE),
         self_guid: AtomicU64::new(0),
+        map_id: AtomicU32::new(u32::MAX),
+        interaction_npc: AtomicU64::new(0),
         mover_ready: AtomicU32::new(0),
         events: Mutex::new(VecDeque::new()),
         chars: Mutex::new(Vec::new()),
@@ -1796,15 +2088,21 @@ fn shared() -> &'static Shared {
         quests: Mutex::new(HashMap::new()),
         quest_asked: Mutex::new(HashSet::new()),
         spells: Mutex::new(Vec::new()),
+        go_templates: Mutex::new(HashMap::new()),
+        go_asked: Mutex::new(std::collections::HashSet::new()),
         actions: Mutex::new(Vec::new()),
         casts: Mutex::new(HashMap::new()),
         self_cast_release: Mutex::new(None),
+        self_cast_arm: Mutex::new(None),
         creatures: Mutex::new(HashMap::new()),
         creature_asked: Mutex::new(HashSet::new()),
         loot: Mutex::new(BnNetLoot::default()),
         giver: Mutex::new(BnNetGiver::default()),
         party: Mutex::new(BnNetParty::default()),
         vendor: Mutex::new(BnNetVendor::default()),
+        banker: Mutex::new(None),
+        bank_errors: Mutex::new(VecDeque::new()),
+        trainer: Mutex::new(BnNetTrainer::default()),
         realms: Mutex::new(Vec::new()),
         realms_epoch: AtomicU64::new(0),
         chars_epoch: AtomicU64::new(0),
@@ -1823,7 +2121,16 @@ fn shared() -> &'static Shared {
         names: Mutex::new(HashMap::new()),
         names_asked: Mutex::new(HashSet::new()),
         chat_events: Mutex::new(VecDeque::new()),
+        social_events: Mutex::new(VecDeque::new()),
+        ignored: Mutex::new(HashSet::new()),
+        emotes: Mutex::new(None),
+        emote_texts: Mutex::new(None),
+        text_emotes: Mutex::new(VecDeque::new()),
         inv_fails: Mutex::new(VecDeque::new()),
+        cast_fails: Mutex::new(VecDeque::new()),
+        spell_hits: Mutex::new(VecDeque::new()),
+        precast_kits: Mutex::new(VecDeque::new()),
+        release_kits: Mutex::new(VecDeque::new()),
         logout_signals: Mutex::new(VecDeque::new()),
         logout_pending: AtomicBool::new(false),
         logout_quitting: AtomicBool::new(false),
@@ -1832,12 +2139,16 @@ fn shared() -> &'static Shared {
         resurrect_sickness: AtomicU32::new(0),
         resurrect_has_timer: AtomicU32::new(0),
         spirit_healer: AtomicU64::new(0),
+        spirit_confirm: AtomicU32::new(0),
         corpse_delay_ms: AtomicU32::new(0),
+        corpse: Mutex::new(None),
         self_attacking: AtomicU32::new(0),
         attack_target: AtomicU64::new(0),
         stop_in_flight: AtomicU32::new(0),
         swing_refusal: Mutex::new(None),
         self_swing_anim: AtomicU32::new(16),
+        stand_state_update: AtomicU32::new(0),
+        level_up_gains: Mutex::new(Vec::new()),
         quest_status: Mutex::new(HashMap::new()),
         taxi_known: Mutex::new(HashMap::new()),
         game_time: Mutex::new(None),
@@ -1847,6 +2158,8 @@ fn shared() -> &'static Shared {
         quest_close_on_cancel: AtomicU32::new(0),
         last_pose: Mutex::new(None),
         self_teleport: Mutex::new(None),
+        self_ride: Mutex::new(None),
+        ride_ack_owed: Mutex::new(None),
         self_pose_from_server: AtomicBool::new(false),
         last_input: Mutex::new((0.0f32, 0.0f32, 0.0f32)),
     })
@@ -1912,12 +2225,36 @@ pub(crate) fn ui_self_guid() -> u64 {
     shared().self_guid.load(Ordering::SeqCst)
 }
 
+/// The conversation's NPC: the guid the `npc` unit token names (`[0xb4e2d0]`).
+pub(crate) fn ui_interaction_npc() -> u64 {
+    shared().interaction_npc.load(Ordering::SeqCst)
+}
+
+/// The cell a window that talks to a creature writes. A zero names nobody and keeps what the
+/// player is already talking to.
+fn note_interaction_npc(guid: u64, sh: &Shared) {
+    if guid != 0 {
+        sh.interaction_npc.store(guid, Ordering::SeqCst);
+    }
+}
+
 /// Our own cast's spell id at its GO, taken once: the player tick plays that
 /// spell's cast kit as a one-shot (`SpellVisual` stage `cast`,
 /// `creature_anim::route_cast_visuals`).
 pub(crate) fn take_self_cast_release() -> Option<u32> {
     shared()
         .self_cast_release
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Our own spell at its START, whatever its cast time, taken once by the player
+/// tick: `0x6e7700` plays a kit for an instant cast too, so the kit is armed by
+/// the wire and not by the cast bar.
+pub(crate) fn take_self_cast_arm() -> Option<u32> {
+    shared()
+        .self_cast_arm
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
@@ -2019,6 +2356,115 @@ pub(crate) fn ui_names() -> HashMap<u64, String> {
         .clone()
 }
 
+pub(crate) fn ui_player_name(guid: u64) -> Option<String> {
+    shared()
+        .names
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&guid)
+        .cloned()
+}
+
+pub(crate) fn ask_player_name(guid: u64) {
+    if guid != 0 {
+        let _ = send_cmd(Cmd::NameQuery { guid });
+    }
+}
+
+pub(crate) fn push_social_event(event: SessionEvent) {
+    let sh = shared();
+    let mut q = sh.social_events.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 128 {
+        q.pop_front();
+    }
+    q.push_back(event);
+}
+
+pub(crate) fn take_social_events() -> Vec<SessionEvent> {
+    let sh = shared();
+    let mut q = sh.social_events.lock().unwrap_or_else(|e| e.into_inner());
+    q.drain(..).collect()
+}
+
+pub(crate) fn set_ignored(guids: HashSet<u64>) {
+    *shared().ignored.lock().unwrap_or_else(|e| e.into_inner()) = guids;
+}
+
+pub(crate) fn is_ignored(guid: u64) -> bool {
+    shared()
+        .ignored
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&guid)
+}
+
+pub(crate) fn ui_unit_female(guid: u64) -> bool {
+    let sh = shared();
+    sh.units
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&guid)
+        .is_some_and(|rec| (rec.fields.unit_bytes_0().unwrap_or(0) >> 16) & 0xff == 1)
+}
+
+pub(crate) fn seat_emotes(emotes: Option<std::sync::Arc<benilla_formats::EmoteSoundCatalog>>) {
+    *shared().emotes.lock().unwrap_or_else(|e| e.into_inner()) = emotes;
+}
+
+pub(crate) fn ui_emotes() -> Option<std::sync::Arc<benilla_formats::EmoteSoundCatalog>> {
+    shared()
+        .emotes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn seat_emote_texts(texts: Option<std::sync::Arc<benilla_formats::EmoteTextCatalog>>) {
+    *shared()
+        .emote_texts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = texts;
+}
+
+pub(crate) fn ui_emote_texts() -> Option<std::sync::Arc<benilla_formats::EmoteTextCatalog>> {
+    shared()
+        .emote_texts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(crate) fn push_text_emote(guid: u64, text_id: u32, target: String) {
+    let sh = shared();
+    let mut q = sh.text_emotes.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 256 {
+        q.pop_front();
+    }
+    q.push_back(crate::chat_vm::PendingTextEmote {
+        performer: guid,
+        text_id,
+        target,
+        tries: 0,
+    });
+}
+
+pub(crate) fn drain_text_emotes() -> Vec<crate::chat_vm::PendingTextEmote> {
+    let sh = shared();
+    let mut q = sh.text_emotes.lock().unwrap_or_else(|e| e.into_inner());
+    q.drain(..).collect()
+}
+
+pub(crate) fn requeue_text_emotes(pending: Vec<crate::chat_vm::PendingTextEmote>) {
+    let sh = shared();
+    let mut q = sh.text_emotes.lock().unwrap_or_else(|e| e.into_inner());
+    for p in pending.into_iter().rev() {
+        if q.len() >= 256 {
+            q.pop_back();
+        }
+        q.push_front(p);
+    }
+}
+
 /// Push one line onto the host's event queue (`bn_net_event`), for the middle layer's
 /// own signals: the drained UI intents, the errors the VM cannot show by itself.
 pub(crate) fn note(line: impl Into<String>) {
@@ -2061,6 +2507,145 @@ pub(crate) fn push_inv_fail(reason: u8) {
 pub(crate) fn take_inv_fails() -> Vec<u8> {
     let sh = shared();
     let mut q = sh.inv_fails.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    q.drain(..).collect()
+}
+
+/// Hand the server's refusal of our own cast to the UI tick, which shows the client's own error
+/// line for the reason. Capped like [`push_inv_fail`]: a held key that spams casts shows the
+/// newest refusals, not the oldest.
+pub(crate) fn push_cast_fail(spell_id: u32, reason: u8, arg: Option<u32>) {
+    let sh = shared();
+    let mut q = sh.cast_fails.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 8 {
+        q.pop_front();
+    }
+    q.push_back((spell_id, reason, arg));
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum VisualEvent {
+    Start {
+        caster: u64,
+        spell: u32,
+        cast_time_ms: u32,
+    },
+    Go {
+        caster: u64,
+        spell: u32,
+        hits: Vec<u64>,
+        misses: Vec<(u64, u8)>,
+        dest: Option<[f32; 3]>,
+        ammo_display_id: Option<u32>,
+    },
+    Fail {
+        caster: u64,
+        spell: u32,
+    },
+    ProjectilePosition {
+        caster: u64,
+        cast_id: u8,
+        position: [f32; 3],
+    },
+    PreResurrect {
+        guid: u64,
+    },
+}
+
+fn visual_events() -> &'static Mutex<VecDeque<VisualEvent>> {
+    static EVENTS: OnceLock<Mutex<VecDeque<VisualEvent>>> = OnceLock::new();
+    EVENTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+pub(crate) fn push_visual_event(event: VisualEvent) {
+    let mut queue = visual_events().lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= 128 {
+        queue.pop_front();
+    }
+    queue.push_back(event);
+}
+
+pub(crate) fn take_visual_events() -> Vec<VisualEvent> {
+    let mut queue = visual_events().lock().unwrap_or_else(|e| e.into_inner());
+    queue.drain(..).collect()
+}
+
+pub(crate) fn clear_visual_events() {
+    visual_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Queue one `(spell, hit guid)` of a `SMSG_SPELL_GO` for the UI tick, which owns the `Spell.dbc`
+/// catalogs the impact leg reads (Speed and the hostility tables, [`spell_wound`]).
+pub(crate) fn push_spell_hit(spell_id: u32, victim: u64) {
+    let sh = shared();
+    let mut q = sh.spell_hits.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 32 {
+        q.pop_front();
+    }
+    q.push_back((spell_id, victim));
+}
+
+/// Drain the spell impacts the UI tick has to react to, in wire order.
+pub(crate) fn take_spell_hits() -> Vec<(u32, u64)> {
+    let sh = shared();
+    let mut q = sh.spell_hits.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    q.drain(..).collect()
+}
+
+/// The three kit queues, drained in wire order and capped like [`push_spell_hit`]: the tick that
+/// reads `SpellVisual.dbc` takes them.
+fn drain_kits(queue: &Mutex<VecDeque<(u64, u32)>>) -> Vec<(u64, u32)> {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    q.drain(..).collect()
+}
+
+/// A caster that is not us, at `SMSG_SPELL_START`: its precast kit.
+pub(crate) fn take_precast_kits() -> Vec<(u64, u32)> {
+    drain_kits(&shared().precast_kits)
+}
+
+/// A caster that is not us, at `SMSG_SPELL_GO`: its cast kit.
+pub(crate) fn take_release_kits() -> Vec<(u64, u32)> {
+    drain_kits(&shared().release_kits)
+}
+
+/// Whether the kit lane prints its own chain, for a probe run (`BN_CAST_TRACE=1`).
+pub(crate) fn cast_trace() -> bool {
+    env_var("BN_CAST_TRACE").is_some()
+}
+
+/// Queue one `(guid, spell)` of a kit the UI tick has to resolve on a unit that is not us.
+fn push_kit(queue: &Mutex<VecDeque<(u64, u32)>>, stage: &str, unit: u64, spell: u32) {
+    if cast_trace() {
+        eprintln!("BnCastLane: wire {stage} unit={unit} spell={spell}");
+    }
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 32 {
+        q.pop_front();
+    }
+    q.push_back((unit, spell));
+}
+
+/// [`spell_wound`] for the UI tick, which holds the `Spell.dbc` row the impact gates read.
+pub(crate) fn ui_spell_wound(victim: u64) -> Option<(u16, bool)> {
+    spell_wound(shared(), victim)
+}
+
+/// Drain the cast refusals the UI tick has to show, in wire order.
+pub(crate) fn take_cast_fails() -> Vec<(u32, u8, Option<u32>)> {
+    let sh = shared();
+    let mut q = sh.cast_fails.lock().unwrap_or_else(|e| e.into_inner());
     if q.is_empty() {
         return Vec::new();
     }
@@ -2155,6 +2740,52 @@ pub(crate) fn keep_item_pushes(mut still: Vec<PendingItemPush>) {
     }
 }
 
+/// A server-created GameObject the swept solver has to walk against: the model its
+/// `GameObjectDisplayInfo` row names, plus the pose the reference places it with.
+pub(crate) struct GoCollider {
+    pub guid: u64,
+    pub pos: [f32; 3],
+    pub quat: [f32; 4],
+    pub scale: f32,
+    pub display_id: u32,
+}
+
+/// Every GameObject within `max_yd` of `from`, nearest first, at most `cap` rows.
+pub(crate) fn go_colliders(from: [f32; 3], max_yd: f32, cap: usize) -> Vec<GoCollider> {
+    let sh = shared();
+    let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows: Vec<(f32, GoCollider)> = units
+        .iter()
+        .filter(|(_, rec)| rec.kind == 5)
+        .map(|(guid, rec)| {
+            let (pos, facing) = effective_pose(rec);
+            let wire = rec.fields.gameobject_rotation();
+            let quat = match wire {
+                Some(q) if q.iter().map(|c| c * c).sum::<f32>() > 0.5 => q,
+                _ => crate::q_rot_z(facing),
+            };
+            let d = {
+                let (dx, dy, dz) = (pos[0] - from[0], pos[1] - from[1], pos[2] - from[2]);
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            };
+            (
+                d,
+                GoCollider {
+                    guid: *guid,
+                    pos,
+                    quat,
+                    scale: rec.fields.object_scale_x().unwrap_or(1.0),
+                    display_id: rec.fields.gameobject_displayid().unwrap_or(0).max(0) as u32,
+                },
+            )
+        })
+        .filter(|(d, _)| *d <= max_yd)
+        .collect();
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    rows.truncate(cap);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
 /// The roster row's name for `guid` (our own character's name arrives this way).
 pub(crate) fn ui_roster_name(guid: u64) -> Option<String> {
     with_chars(|rows| {
@@ -2238,6 +2869,21 @@ pub(crate) fn ui_item_slot_template(entry: u32) -> Option<SlotTemplate> {
             consumable: t.info.is_consumable(),
             spell_0: t.info.has_spell_0(),
         })
+}
+
+/// Ask once for a template the UI needs to name or draw, the way the vendor list asks for the
+/// entries it listed: the row reads `None` until the answer lands, exactly as the reference's
+/// uncached spell-icon path does until its cache callback re-fires the update (`0x4d9140`).
+pub(crate) fn ask_item_template(entry: u32) {
+    if entry == 0 {
+        return;
+    }
+    let sh = shared();
+    let mut asked = sh.item_asked.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = sh.item_queue.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.insert(entry) {
+        queue.push(entry);
+    }
 }
 
 /// One cached template's whole row, the item-tooltip builder's source (`0x5d8b00`'s cache
@@ -2334,6 +2980,34 @@ pub(crate) fn ui_giver() -> BnNetGiver {
     *shared().giver.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The banker currently owning `BankFrame`; both `UnitName("npc")` and slot purchases use it.
+pub(crate) fn ui_banker() -> Option<u64> {
+    *shared().banker.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Close the local bank latch without waiting for another server packet.
+pub(crate) fn close_bank() {
+    clear_bank(shared());
+}
+
+/// Drain the server's bank-slot answers in arrival order.
+pub(crate) fn take_bank_errors() -> Vec<u32> {
+    shared()
+        .bank_errors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect()
+}
+
+fn clear_bank(sh: &Shared) {
+    *sh.banker.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    sh.bank_errors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// The quest panel's one teardown (`0x501130(0, report)`): the giver cell is cleared here, before
 /// the UI pass answers with `QUEST_FINISHED`, so the core never re-enters; the latch is only owed
 /// when a `QuestFrame` panel (kind 1..3, the reference's `0xbe0818` 2..4) was open. The `report`
@@ -2379,6 +3053,29 @@ pub(crate) fn ui_vendor_closed() {
     win.count = 0;
 }
 
+/// The open trainer's list, read by the feed's own thread on the UI tick.
+pub(crate) fn with_trainer<R>(f: impl FnOnce(&BnNetTrainer) -> R) -> R {
+    f(&shared().trainer.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Take the fresh-list flag: 1 the first time after a list lands, when the feed resets the VM's
+/// filter, collapse set and selection as the reference's builder does per list (`0x4d7560`).
+pub(crate) fn take_trainer_fresh() -> bool {
+    let mut win = shared().trainer.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut win.fresh_list)
+}
+
+/// `CloseTrainer()` (`0x4fb350`) sends no packet, and the window's state is only the list, so the
+/// close has to drop it or a re-open at the same trainer would show the old rows.
+pub(crate) fn ui_trainer_closed() {
+    let mut win = shared().trainer.lock().unwrap_or_else(|e| e.into_inner());
+    win.guid = 0;
+    win.services.clear();
+    win.greeting.clear();
+    win.trainer_type = 0;
+    win.fresh_list = false;
+}
+
 /// The pending resurrection offer, as the death dialog's state.
 pub(crate) struct UiResurrect {
     pub caster: u64,
@@ -2398,6 +3095,41 @@ pub(crate) fn ui_resurrect() -> Option<UiResurrect> {
 
 pub(crate) fn ui_spirit_healer() -> u64 {
     shared().spirit_healer.load(Ordering::SeqCst)
+}
+
+/// How many `SMSG_SPIRIT_HEALER_CONFIRM`s are unanswered: the feed fires `CONFIRM_XP_LOSS` once
+/// per bump, the way the reference's confirm handler opens the dialog per message.
+pub(crate) fn ui_spirit_confirm() -> u32 {
+    shared().spirit_confirm.load(Ordering::SeqCst)
+}
+
+/// A ghost's click on its healer (`0x5f03bc` into `SpiritHealerDialog` `0x5df730`): remember the
+/// npc and announce it, exactly the pair the confirm handler does. The click sends nothing; only
+/// the dialog's accept (`AcceptXPLoss()`, `0x48d0c0`) queues 0x21c.
+pub(crate) fn ask_spirit_healer(npc: u64) {
+    let sh = shared();
+    sh.spirit_healer.store(npc, Ordering::SeqCst);
+    sh.spirit_confirm.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The cached `MSG_CORPSE_QUERY` answer: where to walk, and the map the corpse really lies on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UiCorpse {
+    /// The map to draw on: the entrance's for a corpse inside a dungeon.
+    pub display_map: i32,
+    /// Raw WoW coordinates of the corpse, or of its entrance.
+    pub position: [f32; 3],
+    pub corpse_map: u32,
+}
+
+pub(crate) fn ui_corpse() -> Option<UiCorpse> {
+    *shared().corpse.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The reference drops the cache with the ghost bit (`0x5ee990`), so leaving the ghost state
+/// ends the marker and the range events without waiting for an answer.
+pub(crate) fn clear_corpse() {
+    *shared().corpse.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub(crate) fn ui_corpse_delay_ms() -> u32 {
@@ -2499,6 +3231,29 @@ pub(crate) fn ui_self_fields() -> Option<ObjectFields> {
     ui_unit(guid).map(|u| u.fields)
 }
 
+/// The stand state the server set for us (`SMSG_STANDSTATE_UPDATE`), taken once so the
+/// body thread applies it on the frame it lands. The reference (`0x603e50`) applies it to
+/// the local player whatever unit the server meant, with no refusal gate and no packet
+/// back; the field echo is what every other body reads.
+pub(crate) fn take_stand_state_update() -> Option<u8> {
+    match shared().stand_state_update.swap(0, Ordering::SeqCst) {
+        0 => None,
+        held => Some((held - 1) as u8),
+    }
+}
+
+/// The gains `SMSG_LEVELUP_INFO` carried for a level, taken once when that level's descriptor edge
+/// fires `PLAYER_LEVEL_UP`. A miss is the reference's missing row: the stock `ChatFrame_OnEvent`
+/// reads nine `%d`s, so the feed sends zeros rather than nils.
+pub(crate) fn take_level_up_gains(level: u32) -> Option<(LevelUpInfo, u32)> {
+    let mut gains = shared()
+        .level_up_gains
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let at = gains.iter().position(|(l, _)| l.level == level)?;
+    Some(gains.remove(at))
+}
+
 /// The creature visual the server rides us on (`UNIT_FIELD_MOUNTDISPLAYID`),
 /// 0 standing.
 pub(crate) fn ui_self_mount_display() -> u32 {
@@ -2532,6 +3287,21 @@ pub(crate) fn ui_inventory() -> Vec<BnNetInvItem> {
     inventory_rows(shared())
 }
 
+pub(crate) fn ui_bank_inventory() -> Vec<BnNetInvItem> {
+    bank_inventory_rows(shared())
+}
+
+/// Normal and bank rows for Lua container verbs only; never exposed through `bn_net_inv`.
+pub(crate) fn ui_container_inventory() -> Vec<BnNetInvItem> {
+    container_inventory_rows(shared())
+}
+
+fn container_inventory_rows(sh: &Shared) -> Vec<BnNetInvItem> {
+    let mut rows = inventory_rows(sh);
+    rows.extend(bank_inventory_rows(sh));
+    rows
+}
+
 /// The player's own bag containers: the backpack (id 0, 16 slots, no bag item)
 /// then each equipped bag slot 19..=22 as containers 1..=4. `entry` is the bag
 /// item's template entry (0 for the backpack) and `guid` its item object, which
@@ -2563,6 +3333,34 @@ pub(crate) fn ui_bags() -> Vec<(i64, u32, u32, u64)> {
         out.push((
             i64::from(bag_slot) - 18,
             n,
+            rec.fields.object_entry().unwrap_or(0),
+            guid,
+        ));
+    }
+    out
+}
+
+/// The bank's containers (`-1` vault, then equipped bank bags as `5..=10`), independent of
+/// whether `BankFrame` is open. The tuple is `(id, num_slots, bag_entry, bag_guid)`.
+pub(crate) fn ui_bank_bags() -> Vec<(i64, u32, u32, u64)> {
+    let sh = shared();
+    let self_guid = sh.self_guid.load(Ordering::SeqCst);
+    let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(player) = (self_guid != 0).then(|| units.get(&self_guid)).flatten() else {
+        return Vec::new();
+    };
+    let f = &player.fields;
+    let mut out = vec![(-1, 24, 0, 0)];
+    for i in 0..6u8 {
+        let Some(guid) = f.player_bank_bag_slot(i).filter(|&guid| guid != 0) else {
+            continue;
+        };
+        let Some(rec) = units.get(&guid) else {
+            continue;
+        };
+        out.push((
+            i64::from(i) + 5,
+            rec.fields.container_num_slots().unwrap_or(0).min(36),
             rec.fields.object_entry().unwrap_or(0),
             guid,
         ));
@@ -2767,6 +3565,10 @@ fn worker(
     rx: std::sync::mpsc::Receiver<Cmd>,
     mode: RunMode,
 ) {
+    // The census bills the session thread: the socket buffers, the packet decode and
+    // the world state this thread builds.
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
+
     let sh = shared();
     sh.set(ST_CONNECTING);
     sh.event(format!("connect|{host}"));
@@ -2899,6 +3701,7 @@ fn worker(
                 // `Logout()` (which the reference drops) and the host's `CloseLink` end the
                 // worker here.
                 Ok(Cmd::Logout) | Ok(Cmd::CloseLink) | Err(_) => {
+                    clear_bank(sh);
                     sh.event("closed|roster");
                     logon.close();
                     sh.set(ST_IDLE);
@@ -2916,9 +3719,23 @@ fn worker(
         match rx.recv() {
             Ok(Cmd::Enter(guid)) => {
                 sh.self_guid.store(guid, Ordering::SeqCst);
+                clear_bank(sh);
                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                sh.go_templates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                sh.go_asked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 crate::gossip_vm::clear_session();
+                crate::battlefield_vm::clear_session();
                 crate::quest_log_vm::clear_session();
+                // An open trainer window ends with the session, as the app's `Disconnected`
+                // handler clears it (`ui_trainer/net.rs`'s `on_session_end`).
+                ui_trainer_closed();
+                crate::trainer_vm::forget();
                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 // The world loop copies `last_pose` into the self record every
                 // tick, so a pose left from the previous character would
@@ -2927,6 +3744,11 @@ fn worker(
                 *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 // A teleport left over from the previous body must not snap this one.
                 *sh.self_teleport.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                clear_self_ride();
+                // `SMSG_INITIAL_SPELLS` re-sends every running cooldown at world entry, so a
+                // record left from the previous body would outlive the fresh one.
+                crate::cooldowns::clear_session();
+                sh.interaction_npc.store(0, Ordering::SeqCst);
                 *sh.last_input.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0, 0.0);
                 sh.self_pose_from_server.store(false, Ordering::SeqCst);
                 *sh.game_time.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2938,12 +3760,46 @@ fn worker(
                         sh.set(ST_IN_WORLD);
                         sh.event("world|entered");
                         match run_world(&mut session, &rx, sh) {
-                            WorldExit::Closed => return,
+                            WorldExit::Closed => {
+                                clear_bank(sh);
+                                return;
+                            }
+                            WorldExit::LoginRefused(result) => {
+                                clear_bank(sh);
+                                *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                *sh.last_input.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    (0.0, 0.0, 0.0);
+                                sh.self_pose_from_server.store(false, Ordering::SeqCst);
+                                *sh.game_time.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                clear_world_states(sh);
+                                sh.selection.store(0, Ordering::SeqCst);
+                                sh.self_guid.store(0, Ordering::SeqCst);
+                                sh.mover_ready.store(0, Ordering::SeqCst);
+                                crate::gossip_vm::clear_session();
+                                crate::battlefield_vm::clear_session();
+                                crate::quest_log_vm::clear_session();
+                                set_logout_pending(false);
+                                set_logout_quitting(false);
+                                let _ = session.set_read_timeout(None);
+                                report(sh, status_failure(char_login_status(result)));
+                                sh.set(ST_CHARS);
+                                match roster(&mut session, sh) {
+                                    Ok(n) => sh.event(format!("chars|{n}")),
+                                    Err(e) => {
+                                        sh.event(format!("error|char_enum|{e}"));
+                                        report(sh, roster_failure(&e));
+                                    }
+                                }
+                                continue;
+                            }
                             // `SMSG_LOGOUT_COMPLETE`: the same socket is back at the character
                             // park. The reference's Exit Character Selection does exactly this -
                             // the world server keeps answering `CMSG_CHAR_ENUM` on the link after
                             // a logout, so the roster refreshes without re-authenticating.
                             WorldExit::LoggedOut => {
+                                clear_bank(sh);
                                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 // The parked character's pose belongs to its session:
@@ -2959,6 +3815,7 @@ fn worker(
                                 sh.self_guid.store(0, Ordering::SeqCst);
                                 sh.mover_ready.store(0, Ordering::SeqCst);
                                 crate::gossip_vm::clear_session();
+                                crate::battlefield_vm::clear_session();
                                 crate::quest_log_vm::clear_session();
                                 set_logout_pending(false);
                                 set_logout_quitting(false);
@@ -3049,9 +3906,12 @@ fn worker(
                     // `0x46b440`: a success is a result of 0 and carries its own guid and name; the
                     // screen renames that record in place and re-asks nothing, because the reply
                     // leaves the state as it found it.
-                    let (guid, name) = renamed.unwrap_or_default();
+                    let (renamed_guid, renamed_name) = renamed.unwrap_or_default();
+                    if code == 0 && renamed_guid != 0 && !renamed_name.is_empty() {
+                        rename_in_roster(sh, renamed_guid, &renamed_name);
+                    }
                     *sh.rename_reply.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((guid, name, code));
+                        Some((renamed_guid, renamed_name, code));
                 }
                 Err(e) => {
                     sh.event(format!("error|char_rename|{e}"));
@@ -3159,6 +4019,27 @@ fn roster(session: &mut WorldSession, sh: &Shared) -> anyhow::Result<usize> {
     sh.set(ST_CHARS);
     sh.chars_epoch.fetch_add(1, Ordering::SeqCst);
     Ok(chars.len())
+}
+
+/// Apply a successful `SMSG_CHAR_RENAME` to the records both the C ABI and the glue VM read. The
+/// reference mutates the matching roster record in place (`0x46b440`), clearing its rename flags;
+/// asking for another enum would move the stock screen away from the row it was already seated on.
+fn rename_in_roster(sh: &Shared, guid: u64, name: &str) {
+    {
+        let mut records = sh.char_records.lock().unwrap_or_else(|e| e.into_inner());
+        for record in records.iter_mut().filter(|record| record.guid == guid) {
+            record.name = name.to_owned();
+            record.flags &= !(benilla_protocol::CHARACTER_FLAG_RENAME | 0x0200_0000);
+        }
+    }
+    {
+        let mut rows = sh.chars.lock().unwrap_or_else(|e| e.into_inner());
+        for row in rows.iter_mut().filter(|row| row.guid == guid) {
+            copy_name(&mut row.name, name);
+            row.flags &= !(benilla_protocol::CHARACTER_FLAG_RENAME | 0x0200_0000);
+        }
+    }
+    sh.chars_epoch.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Pump the world stream: one `recv` with a short deadline per loop so queued
@@ -3283,6 +4164,9 @@ fn run_world(
                         &benilla_protocol::messages::reclaim_corpse(corpse),
                     );
                 }
+                Ok(Cmd::CorpseQuery) => {
+                    let _ = session.corpse_query();
+                }
                 Ok(Cmd::ResurrectResponse { caster, accept }) => {
                     let _ = session.send_body(
                         benilla_protocol::messages::opcode::CMSG_RESURRECT_RESPONSE,
@@ -3302,6 +4186,70 @@ fn run_world(
                         benilla_protocol::messages::opcode::CMSG_GOSSIP_SELECT_OPTION,
                         &benilla_protocol::messages::gossip_select_option(npc, index, None),
                     );
+                }
+                Ok(Cmd::BattlefieldList { map_id }) => {
+                    if let Err(error) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_BATTLEFIELD_LIST,
+                        &benilla_protocol::messages::battlefield_list(map_id),
+                    ) {
+                        sh.event(format!("error|battlefield|list|{error}"));
+                    }
+                }
+                Ok(Cmd::BattlemasterJoin {
+                    battlemaster,
+                    map_id,
+                    instance_id,
+                    as_group,
+                }) => {
+                    if let Err(error) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_BATTLEMASTER_JOIN,
+                        &benilla_protocol::messages::battlemaster_join(
+                            battlemaster,
+                            map_id,
+                            instance_id,
+                            as_group,
+                        ),
+                    ) {
+                        sh.event(format!("error|battlefield|join|{error}"));
+                    }
+                }
+                Ok(Cmd::BattlefieldJoin {
+                    map_id,
+                    instance_id,
+                    as_group,
+                }) => {
+                    if let Err(error) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_BATTLEFIELD_JOIN,
+                        &benilla_protocol::messages::battlefield_join(
+                            map_id,
+                            instance_id,
+                            as_group,
+                        ),
+                    ) {
+                        sh.event(format!("error|battlefield|join|{error}"));
+                    }
+                }
+                Ok(Cmd::BattlefieldStatusRequest) => {
+                    if let Err(error) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_BATTLEFIELD_STATUS,
+                        &[],
+                    ) {
+                        sh.event(format!("error|battlefield|status|{error}"));
+                    }
+                }
+                Ok(Cmd::BattlefieldPort { map_id, accept }) => {
+                    if let Err(error) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_BATTLEFIELD_PORT,
+                        &benilla_protocol::messages::battlefield_port(map_id, accept),
+                    ) {
+                        sh.event(format!("error|battlefield|port|{error}"));
+                    }
+                }
+                Ok(Cmd::BankerActivate(npc)) => {
+                    let _ = session.banker_activate(npc);
+                }
+                Ok(Cmd::BuyBankSlot(npc)) => {
+                    let _ = session.buy_bank_slot(npc);
                 }
                 Ok(Cmd::NpcTextQuery { text_id, npc }) => {
                     let _ = session.send_body(
@@ -3345,6 +4293,12 @@ fn run_world(
                         &benilla_protocol::messages::set_actionbar_toggles(toggles),
                     );
                 }
+                Ok(Cmd::StandStateChange { state }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_STANDSTATECHANGE,
+                        &benilla_protocol::messages::stand_state_change(state),
+                    );
+                }
                 Ok(Cmd::TogglePvp) => {
                     let _ =
                         session.send_body(benilla_protocol::messages::opcode::CMSG_TOGGLE_PVP, &[]);
@@ -3371,6 +4325,76 @@ fn run_world(
                         sh.event(format!("error|chat|{e}"));
                     }
                 }
+                Ok(Cmd::Channel(command)) => {
+                    use benilla_protocol::messages as m;
+                    use benilla_protocol::messages::opcode as op;
+                    use benilla_ui::script::ChannelCommand as C;
+                    let result = match command {
+                        C::Join { name, password } => session
+                            .send_body(op::CMSG_JOIN_CHANNEL, &m::join_channel(&name, &password)),
+                        C::Leave { name } => {
+                            session.send_body(op::CMSG_LEAVE_CHANNEL, &m::leave_channel(&name))
+                        }
+                        C::List { name } => {
+                            session.send_body(op::CMSG_CHANNEL_LIST, &m::channel_list(&name))
+                        }
+                        C::DisplayOwner { name } => {
+                            session.send_body(op::CMSG_CHANNEL_OWNER, &m::channel_owner(&name))
+                        }
+                        C::SetOwner { name, player } => session.send_body(
+                            op::CMSG_CHANNEL_SET_OWNER,
+                            &m::channel_set_owner(&name, &player),
+                        ),
+                        C::SetPassword { name, password } => session.send_body(
+                            op::CMSG_CHANNEL_PASSWORD,
+                            &m::channel_password(&name, &password),
+                        ),
+                        C::Ban { name, player } => {
+                            session.send_body(op::CMSG_CHANNEL_BAN, &m::channel_ban(&name, &player))
+                        }
+                        C::Invite { name, player } => session
+                            .send_body(op::CMSG_CHANNEL_INVITE, &m::channel_invite(&name, &player)),
+                        C::Kick { name, player } => session
+                            .send_body(op::CMSG_CHANNEL_KICK, &m::channel_kick(&name, &player)),
+                        C::Moderator { name, player } => session.send_body(
+                            op::CMSG_CHANNEL_MODERATOR,
+                            &m::channel_moderator(&name, &player),
+                        ),
+                        C::Unmoderator { name, player } => session.send_body(
+                            op::CMSG_CHANNEL_UNMODERATOR,
+                            &m::channel_unmoderator(&name, &player),
+                        ),
+                        C::Mute { name, player } => session
+                            .send_body(op::CMSG_CHANNEL_MUTE, &m::channel_mute(&name, &player)),
+                        C::Unmute { name, player } => session
+                            .send_body(op::CMSG_CHANNEL_UNMUTE, &m::channel_unmute(&name, &player)),
+                        C::Unban { name, player } => session
+                            .send_body(op::CMSG_CHANNEL_UNBAN, &m::channel_unban(&name, &player)),
+                        C::Moderate { name } => session
+                            .send_body(op::CMSG_CHANNEL_MODERATE, &m::channel_moderate(&name)),
+                        C::ToggleAnnouncements { name } => session.send_body(
+                            op::CMSG_CHANNEL_ANNOUNCEMENTS,
+                            &m::channel_announcements(&name),
+                        ),
+                        C::ListAll => Ok(()),
+                    };
+                    if let Err(e) = result {
+                        sh.event(format!("error|chat|{e}"));
+                    }
+                }
+                Ok(Cmd::RandomRoll { min, max }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::MSG_RANDOM_ROLL,
+                        &benilla_protocol::messages::random_roll(min, max),
+                    );
+                }
+                Ok(Cmd::TextEmote { text_id, target }) => {
+                    let _ = session.set_sheathed(0);
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_TEXT_EMOTE,
+                        &benilla_protocol::messages::text_emote(text_id, target),
+                    );
+                }
                 Ok(Cmd::GiverHello(npc)) => {
                     let _ = session.questgiver_hello(npc);
                 }
@@ -3392,6 +4416,10 @@ fn run_world(
                 Ok(Cmd::GameObjUse(guid)) => {
                     let _ = session.gameobj_use(guid);
                 }
+                Ok(Cmd::AreaTrigger(trigger_id)) => {
+                    let body = benilla_protocol::messages::area_trigger(trigger_id);
+                    let _ = session.send_body(MOVE_OP::CMSG_AREATRIGGER, &body);
+                }
                 Ok(Cmd::QuestAccept { npc, quest }) => {
                     let _ = session.questgiver_accept_quest(npc, quest);
                 }
@@ -3404,10 +4432,20 @@ fn run_world(
                 Ok(Cmd::Cast { spell, target }) => {
                     let dest = (target != 0).then_some(target);
                     match session.cast_spell(spell, dest) {
-                        Ok(()) => sh.event(format!(
-                            "cast|{spell}|{}",
-                            if target != 0 { target } else { 0 }
-                        )),
+                        Ok(()) => {
+                            // The GCD arms as the cast goes out (`StartGlobalCooldown 0x6e2de0`
+                            // behind `0x6e58fb`), not when the server answers.
+                            crate::cooldowns::note(crate::cooldowns::Fact::Gcd { spell });
+                            if cast_trace() {
+                                eprintln!(
+                                    "BnCastLane: sent CMSG_CAST spell={spell} target={target}"
+                                );
+                            }
+                            sh.event(format!(
+                                "cast|{spell}|{}",
+                                if target != 0 { target } else { 0 }
+                            ));
+                        }
                         Err(e) => sh.event(format!("error|cast|{e}")),
                     }
                 }
@@ -3423,8 +4461,18 @@ fn run_world(
                         &spell.to_le_bytes(),
                     );
                 }
-                Ok(Cmd::UseItem { bag, slot, spell }) => {
-                    if let Err(e) = session.use_item(bag, slot, spell) {
+                Ok(Cmd::UseItem {
+                    bag,
+                    slot,
+                    spell,
+                    target,
+                }) => {
+                    let result = if target == 0 {
+                        session.use_item(bag, slot, spell)
+                    } else {
+                        session.use_item_on_object(bag, slot, spell, target)
+                    };
+                    if let Err(e) = result {
                         sh.event(format!("error|use_item|{e}"));
                     }
                 }
@@ -3473,7 +4521,7 @@ fn run_world(
                         }
                         None => {
                             let (row_bag, row_slot) = row_pos_for_wire(bag, slot);
-                            let invt = inventory_rows(sh)
+                            let invt = container_inventory_rows(sh)
                                 .into_iter()
                                 .find(|r| r.bag == row_bag && r.slot == row_slot)
                                 .map(|r| r.info.inventory_type);
@@ -3574,6 +4622,117 @@ fn run_world(
                     if let Err(e) = session.group_disband() {
                         sh.event(format!("error|group|{e}"));
                     }
+                }
+                Ok(Cmd::GroupSetLeader(guid)) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_GROUP_SET_LEADER,
+                        &benilla_protocol::messages::group_set_leader(guid),
+                    ) {
+                        sh.event(format!("error|group|{e}"));
+                    }
+                }
+                Ok(Cmd::Inspect(guid)) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_INSPECT,
+                        &benilla_protocol::messages::full_guid(guid),
+                    ) {
+                        sh.event(format!("error|inspect|{e}"));
+                    }
+                }
+                Ok(Cmd::FriendListRequest) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_FRIEND_LIST,
+                        &benilla_protocol::messages::friend_list(),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::AddFriend { name }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_ADD_FRIEND,
+                        &benilla_protocol::messages::add_friend(&name),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::SetLookingForGroup { slots, comment }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_SET_LOOKING_FOR_GROUP,
+                        &benilla_protocol::messages::set_looking_for_group(slots, &comment),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::LfgQuery { criterion, class }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::MSG_LOOKING_FOR_GROUP,
+                        &benilla_protocol::messages::looking_for_group_query(criterion, class),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::DelFriend { guid }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_DEL_FRIEND,
+                        &benilla_protocol::messages::del_friend(guid),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::AddIgnore { name }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_ADD_IGNORE,
+                        &benilla_protocol::messages::add_ignore(&name),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::DelIgnore { guid }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_DEL_IGNORE,
+                        &benilla_protocol::messages::del_ignore(guid),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::ChatIgnored { guid }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_CHAT_IGNORED,
+                        &benilla_protocol::messages::full_guid(guid),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::Who { request }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_WHO,
+                        &benilla_protocol::messages::who(&request),
+                    ) {
+                        sh.event(format!("error|social|{e}"));
+                    }
+                }
+                Ok(Cmd::NameQuery { guid }) => {
+                    let mut asked = sh.names_asked.lock().unwrap_or_else(|e| e.into_inner());
+                    if guid != 0 && asked.insert(guid) {
+                        if let Err(e) = session.name_query(guid) {
+                            sh.event(format!("error|name|{e}"));
+                        }
+                    }
+                }
+                Ok(Cmd::TrainerList(trainer)) => {
+                    // Drop the old window so the feed treats the answer as an open, the way the
+                    // vendor list does.
+                    sh.trainer.lock().unwrap_or_else(|e| e.into_inner()).guid = 0;
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_TRAINER_LIST,
+                        &benilla_protocol::messages::trainer_list(trainer),
+                    );
+                }
+                Ok(Cmd::TrainerBuySpell { trainer, spell_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_TRAINER_BUY_SPELL,
+                        &benilla_protocol::messages::trainer_buy_spell(trainer, spell_id),
+                    );
                 }
                 Ok(Cmd::VendorList(vendor)) => {
                     sh.vendor.lock().unwrap_or_else(|e| e.into_inner()).guid = 0;
@@ -3714,6 +4873,16 @@ fn run_world(
         };
 
         if let Some((pos, yaw)) = pose {
+            // The ride's ack, sent at the pose its spline ended on: vmangos then relocates us,
+            // broadcasts the stop and hands control back (`MovementHandler.cpp:830-841`). Until it
+            // arrives the server drops every `MSG_MOVE_*` from us, which is how an un-acked Charge
+            // left the two coordinates disagreeing.
+            if let Some(spline_id) = take_ride_ack(sh) {
+                match session.move_spline_done(pos, yaw, spline_id) {
+                    Ok(()) => sh.event(format!("move|spline_done|{spline_id}")),
+                    Err(e) => sh.event(format!("error|spline_done|{e}")),
+                }
+            }
             // Our own body is client-authoritative: the server never relays our `MSG_MOVE_*` back,
             // so the self record only holds the login pose. Without this the host's and the VM's
             // distance tests measure from where we logged in, not where we stand. The exception is
@@ -3921,7 +5090,32 @@ fn run_world(
                 // (empty body) so mangosd advances to PLAYER_STATE_LOGGED_IN;
                 // without it the socket is dropped after the next update tick.
                 match &packet {
-                    ServerPacket::NewWorld { .. } | ServerPacket::TransferPending { .. } => {
+                    ServerPacket::LoginVerifyWorld { map, .. } => {
+                        sh.map_id.store(*map, Ordering::SeqCst);
+                        crate::battlefield_vm::reset_world_enter();
+                        if let Err(error) = session.send_body(
+                            benilla_protocol::messages::opcode::CMSG_BATTLEFIELD_STATUS,
+                            &[],
+                        ) {
+                            sh.event(format!("error|battlefield|status|{error}"));
+                        }
+                    }
+                    ServerPacket::NewWorld { map, .. } => {
+                        sh.map_id.store(*map, Ordering::SeqCst);
+                        crate::battlefield_vm::reset_world_enter();
+                        if let Err(error) = session.send_body(
+                            benilla_protocol::messages::opcode::CMSG_BATTLEFIELD_STATUS,
+                            &[],
+                        ) {
+                            sh.event(format!("error|battlefield|status|{error}"));
+                        }
+                        if let Err(e) = session.worldport_ack() {
+                            sh.event(format!("error|worldport_ack|{e}"));
+                        } else {
+                            sh.event("worldport_ack");
+                        }
+                    }
+                    ServerPacket::TransferPending { .. } => {
                         if let Err(e) = session.worldport_ack() {
                             sh.event(format!("error|worldport_ack|{e}"));
                         } else {
@@ -3943,6 +5137,12 @@ fn run_world(
                     // The leaving answers: `ui_logout.rs`'s `LogoutState` decision table, in the
                     // same wire order. They are intercepted here rather than in `handle_packet`,
                     // which cannot hand a verdict back to the loop.
+                    ServerPacket::CharacterLoginFailed { result } => {
+                        // `LogonCharacter` failed (`0x5aad70`), not the whole session: return to
+                        // the park and surface the status dialog's key.
+                        sh.event(format!("enter|refused|{result}"));
+                        return WorldExit::LoginRefused(*result);
+                    }
                     ServerPacket::LogoutResponse { reason, instant } => {
                         // Logged as the reference logs it: the server's inputs (combat, resting,
                         // account level) are invisible from here.
@@ -3981,6 +5181,7 @@ fn run_world(
                     _ => {}
                 }
                 handle_packet(&packet, sh);
+                crate::net::go_interact::flush_templates(session, sh);
                 flush_item_queries(session, sh);
                 queue_self_quests(session, sh);
                 queue_creature_names(session, sh);
@@ -4009,6 +5210,11 @@ fn run_world(
                 }
                 sh.event(format!("error|recv|{e}"));
                 disconnected(sh);
+                // The host only leaves the world on an event: the stored failure waits for
+                // `sync_menu`, which runs on the Glue VM, so a dead in-world link is invisible
+                // until the world is torn down. 1.12 answers it with `DISCONNECTED_FROM_SERVER`
+                // - `GlueParent.lua` plays glue and shows its DISCONNECTED dialog.
+                sh.event("drop|dead");
                 sh.set(ST_FAILED);
                 return WorldExit::Closed;
             }
@@ -4060,7 +5266,7 @@ fn flush_item_queries(session: &mut WorldSession, sh: &Shared) {
 }
 
 /// Ask for the template of every item object in the player's own equipment,
-/// backpack and equipped bags. The item guid -> entry lookup is the object
+/// backpack, equipped bags, vault and bank bags. The item guid -> entry lookup is the object
 /// table; the caller already holds `units`.
 fn queue_self_items(f: &ObjectFields, units: &HashMap<u64, UnitRec>, sh: &Shared) {
     let mut asked = sh.item_asked.lock().unwrap_or_else(|e| e.into_inner());
@@ -4104,6 +5310,25 @@ fn queue_self_items(f: &ObjectFields, units: &HashMap<u64, UnitRec>, sh: &Shared
         if let Some(guid) = f.player_pack_slot(i) {
             if guid != 0 {
                 ask(guid);
+            }
+        }
+    }
+    for i in 0..24u8 {
+        if let Some(guid) = f.player_bank_slot(i).filter(|&guid| guid != 0) {
+            ask(guid);
+        }
+    }
+    for i in 0..6u8 {
+        let Some(guid) = f.player_bank_bag_slot(i).filter(|&guid| guid != 0) else {
+            continue;
+        };
+        ask(guid);
+        if let Some(bag) = units.get(&guid) {
+            let n = bag.fields.container_num_slots().unwrap_or(0).min(36);
+            for s in 0..n {
+                if let Some(item) = bag.fields.container_slot(s as u8).filter(|&guid| guid != 0) {
+                    ask(item);
+                }
             }
         }
     }
@@ -4302,10 +5527,10 @@ fn auto_equip_slots(inventory_type: u32, has_relic_slot: bool, can_dual_wield: b
 }
 
 /// The inventory row's own addressing for a wire position: rows carry 255 (`BAG_EQUIPPED`) for
-/// worn equipment and 0 for the backpack, whose wire seats start at `SLOT_PACK_FIRST` (23) in the
-/// player's array. A worn bag's contents (19..22) already match.
+/// worn equipment and 0 for the backpack, whose wire seats start at `SLOT_PACK_FIRST` (23) and end
+/// at 38 in the player's array. Worn-bag contents (19..22) and bank positions already match.
 fn row_pos_for_wire(bag: u8, slot: u8) -> (u8, u8) {
-    if bag == BAG_EQUIPPED && slot >= SLOT_PACK_FIRST {
+    if bag == BAG_EQUIPPED && (SLOT_PACK_FIRST..SLOT_PACK_FIRST + 16).contains(&slot) {
         (0, slot - SLOT_PACK_FIRST)
     } else {
         (bag, slot)
@@ -4328,7 +5553,7 @@ fn wire_pos_for_row(bag: u8, slot: u8) -> (u8, u8) {
 /// rather than moved) and the entry that names it. `None` when the row is not there or its
 /// template names no slot, so the caller can keep the client's own packet.
 fn equip_target(sh: &Shared, bag: u8, slot: u8) -> Option<(u8, u32)> {
-    let rows = inventory_rows(sh);
+    let rows = container_inventory_rows(sh);
     let (row_bag, row_slot) = row_pos_for_wire(bag, slot);
     let row = rows
         .iter()
@@ -4424,6 +5649,69 @@ pub(crate) fn inventory_rows(sh: &Shared) -> Vec<BnNetInvItem> {
                 if item != 0 {
                     push(bag_slot, s as u8, item);
                 }
+            }
+        }
+    }
+    out
+}
+
+/// UI-only bank rows. These deliberately do not enter `inventory_rows`/`bn_net_inv`, so the
+/// action bar cannot assign a vault item. Rows keep the wire addresses used by `lua_wire_pos`.
+pub(crate) fn bank_inventory_rows(sh: &Shared) -> Vec<BnNetInvItem> {
+    const BANK_SLOTS: u8 = 24;
+    const BANK_SLOT_FIRST: u8 = 39;
+    const BANK_BAG_SLOT_FIRST: u8 = 63;
+    const BANK_BAGS: u8 = 6;
+    let self_guid = sh.self_guid.load(Ordering::SeqCst);
+    let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
+    let templates = sh.item_templates.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<BnNetInvItem> = Vec::new();
+    let Some(player) = (self_guid != 0).then(|| units.get(&self_guid)).flatten() else {
+        return out;
+    };
+    let f = &player.fields;
+    let mut push = |bag: u8, slot: u8, guid: u64| {
+        let Some(rec) = units.get(&guid) else {
+            return;
+        };
+        let entry = rec.fields.object_entry().unwrap_or(0);
+        if entry == 0 {
+            return;
+        }
+        let mut row = BnNetInvItem {
+            guid,
+            entry,
+            bag,
+            slot,
+            count: rec.fields.item_stack_count().unwrap_or(1),
+            durability: rec.fields.item_durability().unwrap_or(0),
+            max_durability: rec.fields.item_max_durability().unwrap_or(0),
+            ..Default::default()
+        };
+        row.max_durability = row
+            .max_durability
+            .max(templates.get(&entry).map(|t| t.max_durability).unwrap_or(0));
+        row.info = item_info_row(entry, &templates);
+        out.push(row);
+    };
+    for i in 0..BANK_SLOTS {
+        if let Some(guid) = f.player_bank_slot(i).filter(|&guid| guid != 0) {
+            push(BAG_PLAYER_INVENTORY, BANK_SLOT_FIRST + i, guid);
+        }
+    }
+    for i in 0..BANK_BAGS {
+        let wire_slot = BANK_BAG_SLOT_FIRST + i;
+        let Some(bag_guid) = f.player_bank_bag_slot(i).filter(|&guid| guid != 0) else {
+            continue;
+        };
+        push(BAG_EQUIPPED, wire_slot, bag_guid);
+        let Some(bag) = units.get(&bag_guid) else {
+            continue;
+        };
+        let n = bag.fields.container_num_slots().unwrap_or(0).min(36);
+        for s in 0..n {
+            if let Some(item) = bag.fields.container_slot(s as u8).filter(|&guid| guid != 0) {
+                push(wire_slot, s as u8, item);
             }
         }
     }
@@ -4622,6 +5910,9 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         } => {
             if *guid == sh.self_guid.load(Ordering::SeqCst) {
                 let pos = [position.x, position.y, position.z];
+                // The teleport relocates us: the ride under it is void and owes no ack, which is
+                // what a taxi landing looks like (`MovementHandler.cpp:819-820`).
+                clear_self_ride();
                 *sh.self_teleport.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((pos, *orientation));
                 *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos, *orientation));
@@ -4644,12 +5935,53 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         // The unit frames' names: `CMSG_NAME_QUERY` is asked once per player guid
         // (queue_player_names); an empty name is the server's unknown answer.
         ServerPacket::NameQueryResponse { guid, name, .. } => {
-            if !name.is_empty() {
-                sh.names
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(*guid, name.clone());
-            }
+            sh.names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*guid, name.clone());
+        }
+        ServerPacket::ChannelList {
+            channel,
+            flags: _,
+            members,
+        } => crate::net::push_social_event(SessionEvent::ChannelList {
+            channel: channel.clone(),
+            flags: 0,
+            members: members.clone(),
+        }),
+        ServerPacket::ChannelNotify(notice) => {
+            crate::net::push_social_event(SessionEvent::ChannelNotify {
+                notice: notice.notice,
+                channel: notice.channel.clone(),
+                tail: notice.tail.clone(),
+            })
+        }
+        ServerPacket::RandomRoll {
+            min,
+            max,
+            roll,
+            guid,
+        } => crate::net::push_social_event(SessionEvent::RandomRoll {
+            min: *min,
+            max: *max,
+            roll: *roll,
+            guid: *guid,
+        }),
+        ServerPacket::FriendList { friends } => {
+            crate::net::push_social_event(SessionEvent::FriendList {
+                friends: friends.to_vec(),
+            });
+        }
+        ServerPacket::IgnoreList { guids } => {
+            crate::net::push_social_event(SessionEvent::IgnoreList {
+                guids: guids.to_vec(),
+            });
+        }
+        ServerPacket::FriendStatus(status) => {
+            crate::net::push_social_event(SessionEvent::FriendStatus(*status));
+        }
+        ServerPacket::WhoResults(results) => {
+            crate::net::push_social_event(SessionEvent::WhoResults(results.clone()));
         }
         // The death UI's inputs: the offer the DEATH/RESURRECT dialog answers,
         // the spirit healer's confirm, the reclaim delay and our own combat latch.
@@ -4662,9 +5994,22 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         }
         ServerPacket::SpiritHealerConfirm { npc } => {
             sh.spirit_healer.store(*npc, Ordering::SeqCst);
+            // `fetch_add` wraps, so a generation never panics the session thread.
+            sh.spirit_confirm.fetch_add(1, Ordering::SeqCst);
         }
         ServerPacket::CorpseReclaimDelay { delay_ms } => {
             sh.corpse_delay_ms.store(*delay_ms, Ordering::SeqCst);
+        }
+        // The one corpse ask, answered by the same opcode: a found answer is the map marker, a
+        // not-found one (the bones push, `Map.cpp:3615-3619`) drops it.
+        ServerPacket::CorpseQuery(loc) => {
+            let answer = loc.found.then(|| UiCorpse {
+                display_map: loc.display_map,
+                position: loc.position,
+                corpse_map: loc.corpse_map,
+            });
+            *sh.corpse.lock().unwrap_or_else(|e| e.into_inner()) = answer;
+            sh.event(format!("corpse|{}", u8::from(loc.found)));
         }
         // `SMSG_LOGIN_SETTIMESPEED`: the realm clock the lighting's day/night curve reads.
         // Vanilla sends it as the world loads, so the first frames keep the noon row.
@@ -4721,6 +6066,16 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             // indicator. The host must not draw this trace line a second time.
             crate::chat_vm::enqueue(msg);
         }
+        ServerPacket::TextEmote {
+            guid,
+            text_emote,
+            target_name,
+        } => crate::chat_vm::enqueue_text(*guid, *text_emote, target_name.clone()),
+        ServerPacket::Emote { guid, emote_id } => {
+            if let Some(anim) = crate::net::ui_emotes().and_then(|emotes| emotes.anim(*emote_id)) {
+                crate::net::push_event(format!("react|{guid}|{anim}|1"));
+            }
+        }
         // `SMSG_NOTIFICATION` (`0x1cb`, handler `0x401800`): the red error-frame line — `0x4945b0`'s
         // kind 1 with the server's own text, never a chat line. vmangos sends `.gm on` as both a
         // system line and a notification (`Objects/Player.cpp:2676-2677`).
@@ -4761,29 +6116,50 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         } => {
             let start = [start.x, start.y, start.z];
             let path: Vec<[f32; 3]> = path.iter().map(|p| [p.x, p.y, p.z]).collect();
-            apply_monster_move(
-                *guid,
-                start,
-                &path,
-                facing,
-                *stop,
-                *spline_id,
-                *duration_ms,
-                *flying,
-                *run_mode,
-                sh,
-            );
+            if *guid == sh.self_guid.load(Ordering::SeqCst) {
+                apply_self_monster_move(
+                    &path,
+                    *stop,
+                    *spline_id,
+                    *duration_ms,
+                    *flying,
+                    *run_mode,
+                    sh,
+                );
+            } else {
+                apply_monster_move(
+                    *guid,
+                    start,
+                    &path,
+                    facing,
+                    *stop,
+                    *spline_id,
+                    *duration_ms,
+                    *flying,
+                    *run_mode,
+                    sh,
+                );
+            }
         }
-        // A relayed player `MSG_MOVE_*`: an authoritative snap of another body.
+        // A relayed player `MSG_MOVE_*`: an authoritative snap. Ours is never echoed back while we
+        // hold the mover, so one that names our guid came from the server (a relocation, an
+        // interrupted ride) and the local predictor has to adopt it — benilla-app's
+        // `apply_self_move`, which runs after the teleports so a same-frame teleport wins.
         ServerPacket::PlayerMove {
             guid,
             position,
             orientation,
             ..
         } => {
+            let pos = [position.x, position.y, position.z];
+            if *guid == sh.self_guid.load(Ordering::SeqCst) {
+                *sh.self_teleport.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((pos, *orientation));
+                *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos, *orientation));
+            }
             let mut units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = units.get_mut(guid) {
-                rec.pos = [position.x, position.y, position.z];
+                rec.pos = pos;
                 rec.facing = *orientation;
                 rec.spline = None;
             }
@@ -4839,6 +6215,14 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(*entry);
             }
+        }
+        ServerPacket::GameObjectQueryResponse { entry, info } => {
+            crate::net::go_interact::insert_template(
+                sh,
+                *entry,
+                info.as_ref().map_or(0, |i| i.type_id),
+                info.as_ref().map_or(&[0; 24], |i| &i.data),
+            );
         }
         // Creature templates: the target frame's name, rank (elite/boss) and
         // creature type come from here; 1.12 answers with `info = None` for an
@@ -5021,6 +6405,12 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         ServerPacket::LevelUp(info) => {
             // `0x5e38c0`'s level-gated tutorial arm, queued for the next feed.
             crate::tutorial::level_up(info.level);
+            // The gains wait here for the `UNIT_FIELD_LEVEL` edge to spend them: the packet and
+            // the descriptor update are separate sends, and the ding belongs to the edge (`0x6045b0`).
+            sh.level_up_gains
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((*info, u32::from(info.level >= 10)));
             sh.event(format!(
                 "levelup|{}|{}|{}",
                 info.level, info.health, info.powers[0]
@@ -5069,7 +6459,10 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         }
         // The spell book: learned ids in server order; rank-ups supersede the
         // old id in place.
-        ServerPacket::InitialSpells { spell_ids, .. } => {
+        ServerPacket::InitialSpells {
+            spell_ids,
+            cooldowns,
+        } => {
             let mut book = sh.spells.lock().unwrap_or_else(|e| e.into_inner());
             book.clear();
             for id in spell_ids {
@@ -5078,6 +6471,8 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                     book.push(id);
                 }
             }
+            // The cooldowns still running at world entry are the whole truth (`0x6e9670`).
+            crate::cooldowns::note(crate::cooldowns::Fact::Initial(cooldowns.clone()));
         }
         ServerPacket::LearnedSpell { spell_id } => {
             let mut book = sh.spells.lock().unwrap_or_else(|e| e.into_inner());
@@ -5172,6 +6567,21 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         ServerPacket::LootClearMoney => {
             sh.loot.lock().unwrap_or_else(|e| e.into_inner()).gold = 0;
         }
+        // `SMSG_SHOW_BANK` ends the old quest interaction before the Lua frame takes over.
+        ServerPacket::ShowBank { banker } => {
+            ui_giver_closed();
+            crate::gossip_vm::complete();
+            *sh.giver.lock().unwrap_or_else(|e| e.into_inner()) = BnNetGiver::default();
+            *sh.banker.lock().unwrap_or_else(|e| e.into_inner()) = Some(*banker);
+            note_interaction_npc(*banker, sh);
+            sh.event(format!("bank|open|{banker}"));
+        }
+        ServerPacket::BuyBankSlotResult { result } => {
+            sh.bank_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(*result);
+        }
         // Questgiver window. The gossip menu is the VM's own (`gossip_vm`): it latches open on this
         // packet, queries the greeting it lacks, and shows the stock `GossipFrame` once the text
         // lands — the reference's `0x4e26e0`. The `BnNetGiver` snapshot keeps feeding the host's
@@ -5204,6 +6614,7 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             }
             giver.quest_count = quests.len().min(giver.quests.len()) as u32;
             let count = giver.quest_count;
+            note_interaction_npc(*npc, sh);
             // The greeting is the giver's own panel opening over anything the cell held
             // (`0x500bd0`'s latch-first `0x500d74`): a quest window the player declined goes with it.
             ui_giver_closed();
@@ -5235,6 +6646,30 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             crate::gossip_vm::complete();
             sh.event("giver|close".to_string());
         }
+        ServerPacket::BattlefieldList(list) => {
+            crate::battlefield_vm::apply_list(list.clone());
+            sh.event(format!(
+                "battlefield|list|master={:#x}|map={}|instances={}",
+                list.battlemaster,
+                list.map_id,
+                list.instances.len()
+            ));
+        }
+        ServerPacket::BattlefieldStatus(status) => {
+            crate::battlefield_vm::apply_status(status.clone());
+            sh.event(format!(
+                "battlefield|status|slot={}|map={}|status={}",
+                status.slot, status.map_id, status.status
+            ));
+        }
+        ServerPacket::GroupJoinedBattleground { result } => {
+            crate::battlefield_vm::apply_verdict(*result);
+            sh.event(format!("battlefield|verdict|{result}"));
+        }
+        ServerPacket::BattlegroundPlayer { guid, joined } => {
+            crate::battlefield_vm::apply_player(*guid, *joined);
+            sh.event(format!("battlefield|player|{guid:#x}|joined={joined}"));
+        }
         ServerPacket::QuestGiverQuestList(list) => {
             let mut giver = BnNetGiver {
                 npc: list.npc,
@@ -5253,6 +6688,7 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             }
             giver.quest_count = list.quests.len().min(giver.quests.len()) as u32;
             let count = giver.quest_count;
+            note_interaction_npc(list.npc, sh);
             ui_giver_closed();
             *sh.giver.lock().unwrap_or_else(|e| e.into_inner()) = giver;
             sh.event(format!("giver|open|{}|{}", list.npc, count));
@@ -5280,6 +6716,7 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             *sh.giver.lock().unwrap_or_else(|e| e.into_inner()) = giver;
             // The details publisher `0x500ef0` writes `autoFinish` into the cancel latch (`0x50101a`).
             note_quest_close_on_cancel(d.auto_finish);
+            note_interaction_npc(d.npc, sh);
             sh.event(format!("giver|details|{}", d.quest_id));
         }
         ServerPacket::QuestGiverOfferReward(r) => {
@@ -5304,6 +6741,7 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             }
             *sh.giver.lock().unwrap_or_else(|e| e.into_inner()) = giver;
             note_quest_close_on_cancel(r.auto_finish);
+            note_interaction_npc(r.npc, sh);
             sh.event(format!("giver|reward|{}", r.quest_id));
         }
         ServerPacket::QuestGiverRequestItems(r) => {
@@ -5384,6 +6822,7 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 }
             }
             win.count = n as u32;
+            note_interaction_npc(*vendor, sh);
             *sh.vendor.lock().unwrap_or_else(|e| e.into_inner()) = win;
             sh.event(format!("vendor|open|{vendor}|{n}"));
         }
@@ -5420,6 +6859,38 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         } => {
             sh.event(format!("vendor|buyfail|{vendor}|{item_entry}|{reason}"));
         }
+        // ---- trainer ----
+        ServerPacket::TrainerList {
+            trainer,
+            trainer_type,
+            services,
+            title,
+        } => {
+            note_interaction_npc(*trainer, sh);
+            sh.event(format!(
+                "trainer|open|{trainer:#x}|{}|{trainer_type}",
+                services.len()
+            ));
+            let mut win = sh.trainer.lock().unwrap_or_else(|e| e.into_inner());
+            win.guid = *trainer;
+            win.trainer_type = *trainer_type;
+            win.greeting = title.clone();
+            win.services = services.clone();
+            win.fresh_list = true;
+        }
+        ServerPacket::TrainerBuySucceeded { trainer, spell_id } => {
+            // The reference registers no handler (`0x5ab650`/`0x537a60`): the bought row repaints
+            // off `SMSG_LEARNED_SPELL`'s re-evaluation, so the answer is only an event line.
+            sh.event(format!("trainer|bought|{trainer:#x}|{spell_id}"));
+        }
+        ServerPacket::TrainerBuyFailed {
+            trainer,
+            spell_id,
+            error,
+        } => {
+            // The stock window shows no failure text; the code is the event line.
+            sh.event(format!("trainer|buyfail|{trainer:#x}|{spell_id}|{error}"));
+        }
         // The server's verdict on our own cast: failures are reported to the
         // host as `castfail|spell|reason|arg` (reason = SpellCastResult), while
         // a success needs no event (the SpellStart/SpellGo pair follows).
@@ -5431,22 +6902,36 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 // the verdict or the caster is pinned in the cast pose.
                 let self_guid = sh.self_guid.load(Ordering::SeqCst);
                 if self_guid != 0 {
+                    push_visual_event(VisualEvent::Fail {
+                        caster: self_guid,
+                        spell: *spell_id,
+                    });
                     sh.casts
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&self_guid);
                 }
+                // The stock red line, resolved on the UI tick where the Lua VM lives.
+                push_cast_fail(*spell_id, *reason, *arg);
+                // A refused cast drops the GCD armed at its send (`0x6e1d83`, `0x6e1630`), or the
+                // running GCD would be spent on a spell that never went off.
+                crate::cooldowns::note(crate::cooldowns::Fact::Fail { spell: *spell_id });
                 sh.event(format!(
                     "castfail|{}|{}|{}",
                     spell_id,
                     reason,
                     arg.unwrap_or(0)
-                ))
+                ));
             }
         },
         // Cast bars: START opens one, GO / FAILED closes it; pushback moves the
         // start later, which is exactly how the client shrinks the fill.
         ServerPacket::SpellStart(s) => {
+            push_visual_event(VisualEvent::Start {
+                caster: s.caster,
+                spell: s.spell_id,
+                cast_time_ms: s.cast_time_ms,
+            });
             if s.caster != 0 && s.cast_time_ms > 0 {
                 sh.casts.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     s.caster,
@@ -5456,6 +6941,21 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                         duration_ms: s.cast_time_ms,
                         target: s.targets.unit_target.unwrap_or(0),
                     },
+                );
+            }
+            // The kit is armed by the wire, not by the cast bar: `0x6e7700` plays a
+            // precast kit for an instant cast too, which never opens a cast bar.
+            if s.caster != 0 && s.caster == sh.self_guid.load(Ordering::SeqCst) {
+                *sh.self_cast_arm.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.spell_id);
+            }
+            // Our own release lane takes the precast kit from the player's body; every other
+            // caster's wind-up is queued for the tick that can read the visual tables.
+            if s.caster != 0 && s.caster != sh.self_guid.load(Ordering::SeqCst) {
+                push_kit(&sh.precast_kits, "precast", s.caster, s.spell_id);
+            } else if cast_trace() && s.caster != 0 {
+                eprintln!(
+                    "BnCastLane: wire start self spell={} ms={}",
+                    s.spell_id, s.cast_time_ms
                 );
             }
         }
@@ -5471,34 +6971,74 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 *sh.self_cast_release
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(g.spell_id);
+                // The recovery starts at our own GO (`0x6e8498`); when the wire names the cast
+                // item, its ON_USE block keys the record instead (`0x6e8566`).
+                let item_entry = if benilla_protocol::guid::is_item(g.item_or_caster) {
+                    inventory_rows(sh)
+                        .into_iter()
+                        .find(|i| i.guid == g.item_or_caster)
+                        .map(|i| i.entry)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                crate::cooldowns::note(crate::cooldowns::Fact::Go {
+                    spell: g.spell_id,
+                    item_entry,
+                });
                 sh.event(format!("cooldown|{}|0", g.spell_id));
+            } else {
+                push_kit(&sh.release_kits, "cast", g.caster, g.spell_id);
             }
+            push_visual_event(VisualEvent::Go {
+                caster: g.caster,
+                spell: g.spell_id,
+                hits: g.hits.clone(),
+                misses: g.misses.clone(),
+                dest: g.targets.dest.map(|v| [v.x, v.y, v.z]),
+                ammo_display_id: g.ammo_display_id,
+            });
         }
         // Server-pushed cooldowns (school lockout, pet, item procs, GM reset)
         // carry explicit durations; 0 ms falls back to the DBC recovery.
         ServerPacket::SpellCooldownList { caster, cooldowns } => {
             if *caster == 0 || *caster == sh.self_guid.load(Ordering::SeqCst) {
                 for (spell_id, ms) in cooldowns {
+                    // `SMSG_SPELL_COOLDOWN` (`0x6e9460`) is the server's override of the DBC pair.
+                    crate::cooldowns::note(crate::cooldowns::Fact::Wire {
+                        spell: *spell_id,
+                        ms: *ms,
+                    });
                     sh.event(format!("cooldown|{}|{}", spell_id, ms));
                 }
             }
         }
         ServerPacket::CooldownEvent { spell_id, caster } => {
             if *caster == sh.self_guid.load(Ordering::SeqCst) {
+                crate::cooldowns::note(crate::cooldowns::Fact::Event { spell: *spell_id });
                 sh.event(format!("cooldown|{}|0", spell_id));
             }
         }
         ServerPacket::ClearCooldown { spell_id, caster } => {
             if *caster == sh.self_guid.load(Ordering::SeqCst) {
+                crate::cooldowns::note(crate::cooldowns::Fact::Clear { spell: *spell_id });
                 sh.event(format!("cooldownclear|{}", spell_id));
             }
         }
         ServerPacket::CooldownCheat { caster } => {
             if *caster == sh.self_guid.load(Ordering::SeqCst) {
+                crate::cooldowns::note(crate::cooldowns::Fact::Cheat);
                 sh.event("cooldownclear|0".to_string());
             }
         }
-        ServerPacket::SpellFailedOther { caster, .. } => {
+        ServerPacket::SpellFailedOther { caster, spell_id } => {
+            push_visual_event(VisualEvent::Fail {
+                caster: *caster,
+                spell: *spell_id,
+            });
+            if cast_trace() {
+                eprintln!("BnCastLane: wire failed caster={caster}");
+            }
             sh.casts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5675,6 +7215,13 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         } => {
             sh.event(format!("group_result|{operation}|{member}|{result}"));
         }
+        // The server seated us (a drink, an AI rest, a scripted pose). `0x603e50` applies
+        // the byte to the local player through the setter, gated by nothing and sending
+        // nothing back; the body takes it off this latch, ahead of the field echo.
+        ServerPacket::StandStateUpdate { state } => {
+            sh.stand_state_update
+                .store(u32::from(*state) + 1, Ordering::SeqCst);
+        }
         _ => {}
     }
 }
@@ -5707,6 +7254,7 @@ pub extern "C" fn bn_net_connect(
     user: *const c_char,
     pass: *const c_char,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let host = cstr(host)
         .filter(|s| !s.is_empty())
         .or_else(|| env_var("WOW_HOST"))
@@ -5728,6 +7276,7 @@ pub extern "C" fn bn_net_connect(
             return 0; // a session is already running
         }
         let (tx, rx) = channel();
+        clear_visual_events();
         *guard = Some(tx);
         std::thread::Builder::new()
             .name("bn-net".into())
@@ -5919,11 +7468,13 @@ const _BN_NET_PATCH_V1: () = ();
 
 #[no_mangle]
 pub extern "C" fn bn_net_status() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     shared().status()
 }
 
 #[no_mangle]
 pub extern "C" fn bn_net_char_count() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     shared()
         .chars
         .lock()
@@ -5934,6 +7485,7 @@ pub extern "C" fn bn_net_char_count() -> u32 {
 /// Fill `out` with the i-th roster entry. Returns 1 on success.
 #[no_mangle]
 pub extern "C" fn bn_net_char(index: u32, out: *mut BnNetChar) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -5948,6 +7500,7 @@ pub extern "C" fn bn_net_char(index: u32, out: *mut BnNetChar) -> u32 {
 /// Queue `player_login` for a roster guid (after `bn_net_char_count` > 0).
 #[no_mangle]
 pub extern "C" fn bn_net_enter(guid: u64) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     send_cmd(Cmd::Enter(guid)) as u32
 }
 
@@ -5955,6 +7508,7 @@ pub extern "C" fn bn_net_enter(guid: u64) -> u32 {
 /// completed.
 #[no_mangle]
 pub extern "C" fn bn_net_realm_count() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     shared()
         .realms
         .lock()
@@ -5965,6 +7519,7 @@ pub extern "C" fn bn_net_realm_count() -> u32 {
 /// Fill `out` with the i-th realm row. Returns 1 on success.
 #[no_mangle]
 pub extern "C" fn bn_net_realm(index: u32, out: *mut BnNetRealm) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -5989,6 +7544,7 @@ pub extern "C" fn bn_net_realm(index: u32, out: *mut BnNetRealm) -> u32 {
 /// `ST_CHARS`).
 #[no_mangle]
 pub extern "C" fn bn_net_realm_pick(index: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     send_cmd(Cmd::RealmPick(index)) as u32
 }
 
@@ -6008,6 +7564,7 @@ pub extern "C" fn bn_net_char_create(
     hair_color: u8,
     facial: u8,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let Some(name) = cstr(name) else {
         return 0;
     };
@@ -6030,6 +7587,7 @@ pub extern "C" fn bn_net_char_create(
 /// Delete a roster character. Answers as `char_delete|<guid>|<code>`.
 #[no_mangle]
 pub extern "C" fn bn_net_char_delete(guid: u64) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if guid == 0 {
         return 0;
     }
@@ -6040,6 +7598,7 @@ pub extern "C" fn bn_net_char_delete(guid: u64) -> u32 {
 /// `char_rename|<guid>|<code>`, and a success re-reads the roster.
 #[no_mangle]
 pub extern "C" fn bn_net_char_rename(guid: u64, name: *const c_char) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let Some(name) = cstr(name) else {
         return 0;
     };
@@ -6052,6 +7611,7 @@ pub extern "C" fn bn_net_char_rename(guid: u64, name: *const c_char) -> u32 {
 /// Re-ask the roster (after the host's own refresh, or re-entry to the park).
 #[no_mangle]
 pub extern "C" fn bn_net_refresh_roster() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     send_cmd(Cmd::RefreshRoster) as u32
 }
 
@@ -6060,6 +7620,7 @@ pub extern "C" fn bn_net_refresh_roster() -> u32 {
 /// button). Answers as `logout|roster` plus a fresh roster at `ST_CHARS`.
 #[no_mangle]
 pub extern "C" fn bn_net_logout_to_roster() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     send_cmd(Cmd::LogoutToRoster) as u32
 }
 
@@ -6069,6 +7630,7 @@ pub extern "C" fn bn_net_logout_to_roster() -> u32 {
 /// is nothing cached yet.
 #[no_mangle]
 pub extern "C" fn bn_net_reconnect() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let creds = shared()
         .creds
         .lock()
@@ -6110,11 +7672,13 @@ pub extern "C" fn bn_net_reconnect() -> u32 {
 /// both at an inventory row's own bag (0 the backpack, 19..22 a worn bag, 0xFF the doll),
 /// 13 = swap inventory slots (a = src, b = dst),
 /// 24 = accept a group invite, 25 = leave/disband the group,
-/// 26 = invite by name (text), 27 = decline the pending invite.
+/// 26 = invite by name (text), 27 = decline the pending invite,
+/// 37 = banker activation (a = banker guid), 38 = buy a bank bag slot (a = banker guid).
 /// A bag byte of 0xFF means the player's own equipment array
 /// ([`BAG_EQUIPPED`]). Returns 1 when the command was queued.
 #[no_mangle]
 pub extern "C" fn bn_net_send(kind: u32, a: u64, b: u32, text: *const c_char) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let cmd = match kind {
         1 => match cstr(text) {
             Some(t) => Cmd::Chat(t),
@@ -6144,6 +7708,7 @@ pub extern "C" fn bn_net_send(kind: u32, a: u64, b: u32, text: *const c_char) ->
                 bag,
                 slot,
                 spell: (a & 0xff) as u8,
+                target: 0,
             }
         }
         12 => {
@@ -6227,7 +7792,18 @@ pub extern "C" fn bn_net_send(kind: u32, a: u64, b: u32, text: *const c_char) ->
         },
         // 34 = gossip hello (a = npc): the menu of a unit with `UNIT_NPC_FLAGS`
         // gossip, which the questgiver hello's quest list never fills.
+        // 35 = the trainer's service list (a = trainer guid); answers as `trainer|open|...`.
+        // 36 = learn a service (a = trainer guid, b = the wire spell id).
         34 => Cmd::GossipHello(a),
+        35 => Cmd::TrainerList(a),
+        36 => Cmd::TrainerBuySpell {
+            trainer: a,
+            spell_id: b as u32,
+        },
+        // 37 = ask a banker to show the vault (a = banker guid).
+        // 38 = buy a bag slot (a = open banker guid).
+        37 => Cmd::BankerActivate(a),
+        38 => Cmd::BuyBankSlot(a),
         _ => return 0,
     };
     send_cmd(cmd) as u32
@@ -6239,6 +7815,9 @@ mod npc_flags {
     pub const GOSSIP: u32 = 0x1;
     pub const QUESTGIVER: u32 = 0x2;
     pub const VENDOR: u32 = 0x4;
+    pub const BANKER: u32 = 0x100;
+    pub const TRAINER: u32 = 0x10;
+    pub const SPIRITHEALER: u32 = 0x20;
 }
 
 /// The cached `SMSG_QUESTGIVER_STATUS` gate (`cursor_mode.rs::questgiver_has_quest`, `0x5df490`):
@@ -6252,9 +7831,9 @@ fn questgiver_has_quest(status: Option<u32>) -> bool {
 }
 
 /// The first-match-wins NPC-service ladder (`click.rs`'s `service_arm` over `0x5f0130`),
-/// projected onto the kinds this kernel sends: gossip `34`, questgiver `18`, vendor `28`. Bits 3
-/// and up have arms (taxi, trainer, bank, binder, stable) with no verb here; they are all higher
-/// than the three above, so first-match-wins over them is unchanged and they send nothing.
+/// projected onto the kinds this kernel sends: gossip `34`, questgiver `18`, vendor `28`, banker
+/// `37`. The other higher bits (taxi, trainer, binder, stable) have no verb here. Bit 5's "verb"
+/// is the XP-loss dialog: `bn_net_unit_click` takes that arm itself, because it needs no packet.
 fn service_send(npc_flags: u32, quest_status: Option<u32>) -> Option<u32> {
     if npc_flags & npc_flags::GOSSIP != 0 {
         Some(34)
@@ -6262,6 +7841,8 @@ fn service_send(npc_flags: u32, quest_status: Option<u32>) -> Option<u32> {
         Some(18)
     } else if npc_flags & npc_flags::VENDOR != 0 {
         Some(28)
+    } else if npc_flags & npc_flags::BANKER != 0 {
+        Some(37)
     } else {
         None
     }
@@ -6283,11 +7864,12 @@ fn queued(cmd: Cmd, kind: u32) -> u32 {
 /// first (`0x492820`) and then runs the unit dispatcher's branch (`0x60bea0`): the loot fork for a
 /// corpse, `CanAttack` for anything hostile, else the service ladder.
 ///
-/// Returns the `bn_net_send` kind queued for the branch (2 attack, 4 loot, 5 use, 18/28/34 a
+/// Returns the `bn_net_send` kind queued for the branch (2 attack, 4 loot, 5 use, 18/28/34/37 a
 /// service hello), or 3 for a select alone. An unresolved faction is read as hostile, the way the
 /// reference reads a data gap: a missing DBC row must never cost the player their swing.
 #[no_mangle]
 pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let Some(unit) = ui_unit(guid) else {
         return 0;
     };
@@ -6296,7 +7878,9 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
     }
     // A GameObject is used and never selected (`OnUse 0x5f8660`).
     if unit.kind == 5 {
-        return queued(Cmd::GameObjUse(guid), 5);
+        let sh = shared();
+        let (cmd, kind) = crate::net::go_interact::action(sh, &unit.fields, guid);
+        return if kind == 0 { 0 } else { queued(cmd, kind) };
     }
     // The click's entry selects first, whatever leg follows (`0x492820`).
     send_cmd(Cmd::Target(guid));
@@ -6320,10 +7904,32 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
         return queued(Cmd::Attack(guid), 2);
     }
     // The alive branch (`0x60c162`): `UNIT_NPC_FLAGS`, gated by the cached quest status.
-    match service_send(unit.fields.unit_npc_flags(), ui_quest_status(guid)) {
+    let npc_flags = unit.fields.unit_npc_flags();
+    // The service gate of `InteractWithNpc` (`0x5f0130`): centre to centre, squared, against
+    // `s_interactRangeSq` (`0xc4c28c`). Beyond it the reference sends nothing - it only walks up
+    // first when `walk` is set, which is `CanAutoInteract` (`0x60f900`), and benilla has no approach
+    // in this lane yet - and a NaN distance passes the way it does there. A player with no
+    // position is a data gap, and the verb is not lost to it.
+    let own_pos = ui_player().map(|player| player.pos);
+    if own_pos.is_some_and(|own| {
+        let d2 = crate::cursor::dist_sq(unit.pos, own);
+        d2.is_finite() && d2 > crate::cursor::SERVICE_RANGE_SQ
+    }) {
+        return 3;
+    }
+    match service_send(npc_flags, ui_quest_status(guid)) {
         Some(34) => queued(Cmd::GossipHello(guid), 34),
         Some(18) => queued(Cmd::GiverHello(guid), 18),
         Some(28) => queued(Cmd::VendorList(guid), 28),
+        Some(37) => queued(Cmd::BankerActivate(guid), 37),
+        // The ghost's healer arm (`0x5f03bc` into `SpiritHealerDialog` `0x5df730`), after every
+        // arm the ladder tests above it: it queues no packet, it only announces the dialog.
+        _ if npc_flags & npc_flags::SPIRITHEALER != 0
+            && ui_player().is_some_and(|p| p.ghost != 0) =>
+        {
+            ask_spirit_healer(guid);
+            3
+        }
         _ => 3,
     }
 }
@@ -6332,6 +7938,7 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
 /// (`guid` set), 0 otherwise.
 #[no_mangle]
 pub extern "C" fn bn_net_loot(out: *mut BnNetLoot) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -6347,6 +7954,7 @@ pub extern "C" fn bn_net_loot(out: *mut BnNetLoot) -> u32 {
 /// or with a pending invite, 0 otherwise (the caller then skips the frames).
 #[no_mangle]
 pub extern "C" fn bn_net_group(out: *mut BnNetParty) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -6361,6 +7969,7 @@ pub extern "C" fn bn_net_group(out: *mut BnNetParty) -> u32 {
 /// The open vendor/shop window; returns the number of stock rows (0 = closed).
 #[no_mangle]
 pub extern "C" fn bn_net_vendor(out: *mut BnNetVendor) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -6372,10 +7981,24 @@ pub extern "C" fn bn_net_vendor(out: *mut BnNetVendor) -> u32 {
     count
 }
 
+/// The trainer whose list is showing, 0 when none — the rows themselves are the VM's, which the
+/// DLL feeds from the store, so the host needs only the guid. Its use is the same as
+/// `bn_net_gossip_npc`'s: the portrait a stock frame titles itself with.
+#[no_mangle]
+pub extern "C" fn bn_net_trainer_npc() -> u64 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
+    shared()
+        .trainer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .guid
+}
+
 /// The open questgiver window. Returns its mode (0 closed, 1 menu,
 /// 2 accept panel, 3 reward/progress panel).
 #[no_mangle]
 pub extern "C" fn bn_net_giver(out: *mut BnNetGiver) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -6391,6 +8014,7 @@ pub extern "C" fn bn_net_giver(out: *mut BnNetGiver) -> u32 {
 /// or `error|cast|...` event lines.
 #[no_mangle]
 pub extern "C" fn bn_net_cast(spell: u32, target: u64) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     send_cmd(Cmd::Cast { spell, target }) as u32
 }
 
@@ -6398,6 +8022,7 @@ pub extern "C" fn bn_net_cast(spell: u32, target: u64) -> u32 {
 /// Returns the byte count (0 when the queue is empty or `cap` is too small).
 #[no_mangle]
 pub extern "C" fn bn_net_event(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if buf.is_null() || cap == 0 {
         return 0;
     }
@@ -6418,6 +8043,8 @@ pub extern "C" fn bn_net_event(buf: *mut c_char, cap: u32) -> u32 {
 /// link, no logout ask on the wire.
 #[no_mangle]
 pub extern "C" fn bn_net_disconnect() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
+    clear_visual_events();
     menu_logout() as u32
 }
 
@@ -6428,6 +8055,7 @@ pub extern "C" fn bn_net_disconnect() -> u32 {
 /// simulation so rubber-banding stops.
 #[no_mangle]
 pub extern "C" fn bn_net_set_pose(x: f32, y: f32, z: f32, yaw: f32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     *shared().last_pose.lock().unwrap_or_else(|e| e.into_inner()) = Some(([x, y, z], yaw));
     1
 }
@@ -6443,6 +8071,7 @@ pub extern "C" fn bn_net_set_pose(x: f32, y: f32, z: f32, yaw: f32) -> u32 {
 /// the server sees exactly the axes the world frame started.
 #[no_mangle]
 pub extern "C" fn bn_net_set_input(forward: f32, strafe: f32, turn: f32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if UI_MOVE.load(Ordering::SeqCst) {
         return 1;
     }
@@ -6470,6 +8099,7 @@ pub(crate) fn ui_set_move(forward: f32, strafe: f32, turn: f32, held: bool) {
 /// snapshot exists (i.e. the world stream has delivered the player object).
 #[no_mangle]
 pub extern "C" fn bn_net_player(out: *mut BnNetPlayer) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -6486,6 +8116,7 @@ pub extern "C" fn bn_net_player(out: *mut BnNetPlayer) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn bn_net_self_guid() -> u64 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     shared().self_guid.load(Ordering::SeqCst)
 }
 
@@ -6494,6 +8125,7 @@ pub extern "C" fn bn_net_self_guid() -> u64 {
 /// that bakes a unit's portrait finds the body the same way the frames do.
 #[no_mangle]
 pub extern "C" fn bn_net_token_guid(token: *const c_char) -> u64 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let Some(token) = crate::cstr_to_str(token) else {
         return 0;
     };
@@ -6503,6 +8135,7 @@ pub extern "C" fn bn_net_token_guid(token: *const c_char) -> u64 {
 /// Number of objects currently tracked from the world stream.
 #[no_mangle]
 pub extern "C" fn bn_net_unit_count() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     shared()
         .units
         .lock()
@@ -6513,6 +8146,7 @@ pub extern "C" fn bn_net_unit_count() -> u32 {
 /// Fill `out` with one tracked object. Returns 1 on success.
 #[no_mangle]
 pub extern "C" fn bn_net_unit(index: u32, out: *mut BnNetUnit) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -6611,6 +8245,7 @@ pub extern "C" fn bn_net_unit_virtual_items(
     out_info: *mut u8,
     out_sheath: *mut u8,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out_displays.is_null() || out_info.is_null() || out_sheath.is_null() {
         return 0;
     }
@@ -6649,6 +8284,7 @@ pub extern "C" fn bn_net_unit_virtual_items(
 /// equipment moves, so the shield stays there across a whole unarmed fight.
 #[no_mangle]
 pub extern "C" fn bn_net_unit_sheath(guid: u64) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let sh = shared();
     let state = if guid == sh.self_guid.load(Ordering::SeqCst) {
         ui_self_fields().and_then(|f| f.unit_sheath_state())
@@ -6687,6 +8323,7 @@ pub extern "C" fn bn_net_unit_sheath(guid: u64) -> u32 {
 /// no weapon template answers, which is the clip a bare fist plays.
 #[no_mangle]
 pub extern "C" fn bn_unit_swing_anim(guid: u64) -> u16 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let sh = shared();
     if guid == sh.self_guid.load(Ordering::SeqCst) {
         return self_main_swing(sh);
@@ -6699,6 +8336,21 @@ pub extern "C" fn bn_unit_swing_anim(guid: u64) -> u16 {
             .map_or((0, 0), |(c, sc, _, _)| (u32::from(c), u32::from(sc)))
     };
     swing_anim_main(class, subclass)
+}
+
+/// The yd/s a remote body's server spline carries, 0 while it is at rest or on the local player's
+/// own guid (whose mover the middle layer already rates). `0x5fe2f0`'s numerator for a unit the
+/// client does not drive: the reference scales a drawn gait by the path speed it was handed.
+pub(crate) fn unit_spline_speed(guid: u64) -> f32 {
+    let sh = shared();
+    if guid == sh.self_guid.load(Ordering::SeqCst) {
+        return 0.0;
+    }
+    let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
+    match units.get(&guid).and_then(|r| r.spline.as_ref()) {
+        Some(s) if s.running(std::time::Instant::now()) => s.speed(),
+        _ => 0.0,
+    }
 }
 
 /// The equipped main hand as the swing clip reads it.
@@ -6777,6 +8429,7 @@ fn swing_anim_main(class: u32, subclass: u32) -> u16 {
 /// One tracked object by guid (the host's target lookup: no sort, one hit).
 #[no_mangle]
 pub extern "C" fn bn_net_unit_by_guid(guid: u64, out: *mut BnNetUnit) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() || guid == 0 {
         return 0;
     }
@@ -6794,9 +8447,10 @@ const VANILLA_WALK_SPEED: f32 = 2.5;
 
 /// The unit's own gait off the server's spline, by the reference's test (`0x5fd100`/`0x5fd224`):
 /// Run only above twice the walk speed, else Walk; a finished spline stands (AnimationData 0).
-/// The picker reads the speed the mover carries, not the spline's run bit:
-/// `SMSG_MONSTER_MOVE` sets `SPLINEFLAG_RUNMODE` on every patrol here while the guard travels at
-/// 2.5 yd/s, and the reference plays that as Walk.
+/// The picker reads the speed the mover actually carries, so the spline's run bit is not the
+/// clip's selector — `SMSG_MONSTER_MOVE` sets it on every spline here while a patrol travels at
+/// 2.5 yd/s, and the reference plays that as Walk. The local player's own picker uses the same
+/// boundary (`crate::player`, `hs > 2.0 * 2.5`).
 fn spline_gait(rec: &UnitRec) -> u32 {
     match rec.spline.as_ref() {
         Some(s) if s.running(std::time::Instant::now()) => {
@@ -6871,21 +8525,17 @@ fn victim_mainhand(sh: &Shared, guid: u64) -> Option<(u8, u8)> {
     }
 }
 
-/// The one reaction clip a melee swing asks of its victim: the defense arm first (a defended hit
-/// never flinches, `0x624552`), else the wound flinch, with the full-body choice. `None` when the
-/// victim is dead, the template refuses it, or the swing dealt no damage.
-fn victim_reaction(sh: &Shared, s: &AttackerState) -> Option<(u16, bool)> {
-    let engaged = sh
-        .engaged
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&s.victim);
-    // Our own body is client-authoritative: the server never sends it a spline, so
-    // `UnitRec.spline` stays empty while we walk and `spline_gait` would call us
-    // standing. The gait has to come from our own movement input, the same Walk/Run
-    // split `player::anim` reads, or a moving wound takes the whole body.
+/// The inputs every wound entry reads: the victim's template entry, the gait the full-body test
+/// needs, whether it is moving, whether it is mounted. `None` for a unit not streamed to us or a
+/// corpse (`0x624552`: a lootable body shows neither flinch nor spurt).
+///
+/// Our own body is client-authoritative: the server never sends it a spline, so `UnitRec.spline`
+/// stays empty while we walk and `spline_gait` would call us standing. The gait has to come from
+/// our own movement input, the same Walk/Run split `player::anim` reads, or a moving wound takes
+/// the whole body.
+fn wound_context(sh: &Shared, victim: u64) -> Option<(u32, u32, bool, bool)> {
     let self_guid = sh.self_guid.load(Ordering::SeqCst);
-    let self_moving = if s.victim == self_guid {
+    let self_moving = if victim == self_guid {
         let input = *sh.last_input.lock().unwrap_or_else(|e| e.into_inner());
         // The same committed-lower-body test `player::lower_body_committed` uses: any
         // forward/strafe/turn axis, not just a held key at speed.
@@ -6893,33 +8543,62 @@ fn victim_reaction(sh: &Shared, s: &AttackerState) -> Option<(u16, bool)> {
     } else {
         false
     };
-    let (entry, base_anim, moving, mounted) = {
-        let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
-        let rec = units.get(&s.victim)?;
-        // `0x624552`: a lootable corpse shows neither the flinch nor the spurt.
-        if rec.fields.unit_is_dead() || rec.fields.unit_lootable() {
-            return None;
-        }
-        let entry = rec
-            .fields
-            .raw_fields()
-            .find(|(index, _)| *index == 3)
-            .map(|(_, value)| value)
-            .unwrap_or(0);
-        let (gait, moving) = if s.victim == self_guid {
-            (u32::from(self_moving) * 4, self_moving)
-        } else {
-            let gait = spline_gait(rec);
-            (gait, gait != 0)
-        };
-        (entry, gait, moving, rec.fields.unit_mount_display_id() != 0)
+    let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
+    let rec = units.get(&victim)?;
+    if rec.fields.unit_is_dead() || rec.fields.unit_lootable() {
+        return None;
+    }
+    let entry = rec
+        .fields
+        .raw_fields()
+        .find(|(index, _)| *index == 3)
+        .map(|(_, value)| value)
+        .unwrap_or(0);
+    let (gait, moving) = if victim == self_guid {
+        (u32::from(self_moving) * 4, self_moving)
+    } else {
+        let gait = spline_gait(rec);
+        (gait, gait != 0)
     };
-    let no_wound = sh
-        .creatures
+    Some((entry, gait, moving, rec.fields.unit_mount_display_id() != 0))
+}
+
+/// Whether the victim is in combat, which picks CombatWound over StandWound (`0x60ea70`).
+fn engaged(sh: &Shared, victim: u64) -> bool {
+    sh.engaged
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&victim)
+}
+
+/// The template's `DO_NOT_PLAY_WOUND_ANIM` (`0x60ea9f`), which gates the animation only.
+fn no_wound_anim(sh: &Shared, entry: u32) -> bool {
+    sh.creatures
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&entry)
-        .is_some_and(|t| t.type_flags & DO_NOT_PLAY_WOUND_ANIM != 0);
+        .is_some_and(|t| t.type_flags & DO_NOT_PLAY_WOUND_ANIM != 0)
+}
+
+/// The impact leg's flinch (`0x6e8c89` → `0x60ea70(unit, 0)`): severity 0, so engagement alone
+/// picks CombatWound over StandWound. `None` when the victim's template refuses it. The caller
+/// holds the two `Spell.dbc` gates: Speed at or below 0 (`0x6e8159`, impacts not missiles) and
+/// hostility 2 (`0x6ea280`, [`benilla_formats::SpellDisplay::is_harmful`]).
+fn spell_wound(sh: &Shared, victim: u64) -> Option<(u16, bool)> {
+    let (entry, base_anim, moving, mounted) = wound_context(sh, victim)?;
+    if no_wound_anim(sh, entry) {
+        return None;
+    }
+    let id = wound_anim(0, engaged(sh, victim));
+    Some((id, wound_full_body(id, base_anim, moving, mounted)))
+}
+
+/// The one reaction clip a melee swing asks of its victim: the defense arm first (a defended hit
+/// never flinches, `0x624552`), else the wound flinch, with the full-body choice. `None` when the
+/// victim is dead, the template refuses it, or the swing dealt no damage.
+fn victim_reaction(sh: &Shared, s: &AttackerState) -> Option<(u16, bool)> {
+    let (entry, base_anim, moving, mounted) = wound_context(sh, s.victim)?;
+    let no_wound = no_wound_anim(sh, entry);
     if let Some(anim) = defense_anim(s.victim_state, victim_mainhand(sh, s.victim)) {
         // The flag refuses only the parry (`0x60ec1f`); dodge and block are ungated.
         if s.victim_state == 3 && no_wound {
@@ -6933,7 +8612,7 @@ fn victim_reaction(sh: &Shared, s: &AttackerState) -> Option<(u16, bool)> {
     if !matches!(s.victim_state, 1 | 4) || s.damage == 0 || no_wound {
         return None;
     }
-    let id = wound_anim(s.hit_info, engaged);
+    let id = wound_anim(s.hit_info, engaged(sh, s.victim));
     Some((id, wound_full_body(id, base_anim, moving, mounted)))
 }
 
@@ -6995,9 +8674,13 @@ fn unit_row(guid: u64, rec: &UnitRec) -> BnNetUnit {
         kind: rec.kind,
         level: f.unit_level().unwrap_or(0),
         // A gameobject's look never rides `UNIT_FIELD_DISPLAYID`: the reference
-        // reads `GAMEOBJECT_DISPLAYID` for kind 5 (`live_display.rs`).
+        // reads `GAMEOBJECT_DISPLAYID` for kind 5 (`live_display.rs`). A corpse reads
+        // `CORPSE_FIELD_DISPLAY_ID`, which is why `Interface\Corpses\` is absent from the
+        // patch chain: the body is an ordinary `CreatureDisplayInfo` model (`0x5d6ce0`).
         display_id: if rec.kind == 5 {
             f.gameobject_displayid().unwrap_or(0)
+        } else if rec.kind == 7 {
+            i32::try_from(f.corpse_display_id().unwrap_or(0)).unwrap_or(0)
         } else {
             f.unit_displayid().unwrap_or(0)
         },
@@ -7005,7 +8688,9 @@ fn unit_row(guid: u64, rec: &UnitRec) -> BnNetUnit {
         max_health: f.unit_max_health().unwrap_or(0),
         target: f.unit_target().unwrap_or(0),
         mount: f.unit_mount_display_id(),
-        dead: f.unit_is_dead() as u8,
+        // A corpse carries no `UNIT_FIELD_HEALTH`: its object type is its death, and the host's
+        // death-pose latch keys on this bit.
+        dead: (f.unit_is_dead() || rec.kind == 7) as u8,
         x: pos[0],
         y: pos[1],
         z: pos[2],
@@ -7074,8 +8759,11 @@ fn unit_row(guid: u64, rec: &UnitRec) -> BnNetUnit {
 /// Drop the tracked objects, e.g. after leaving the world.
 #[no_mangle]
 pub extern "C" fn bn_net_units_clear() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let sh = shared();
+    clear_bank(sh);
     sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    clear_self_ride();
     *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
     1
 }
@@ -7084,6 +8772,7 @@ pub extern "C" fn bn_net_units_clear() -> u32 {
 /// until the server answers the log's query.
 #[no_mangle]
 pub extern "C" fn bn_net_quest_info(quest_id: u32, out: *mut BnNetQuestInfo) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() || quest_id == 0 {
         return 0;
     }
@@ -7110,6 +8799,7 @@ pub extern "C" fn bn_net_quest_info(quest_id: u32, out: *mut BnNetQuestInfo) -> 
 /// Learned spells in book order.
 #[no_mangle]
 pub extern "C" fn bn_net_spell_count() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     shared()
         .spells
         .lock()
@@ -7120,6 +8810,7 @@ pub extern "C" fn bn_net_spell_count() -> u32 {
 /// The spell id at `index`; 0 when out of range.
 #[no_mangle]
 pub extern "C" fn bn_net_spell(index: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let sh = shared();
     let book = sh.spells.lock().unwrap_or_else(|e| e.into_inner());
     book.get(index as usize).copied().unwrap_or(0)
@@ -7128,6 +8819,7 @@ pub extern "C" fn bn_net_spell(index: u32) -> u32 {
 /// Occupied action-bar slots, sorted by slot index.
 #[no_mangle]
 pub extern "C" fn bn_net_action_count() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     shared()
         .actions
         .lock()
@@ -7138,6 +8830,7 @@ pub extern "C" fn bn_net_action_count() -> u32 {
 /// One action-bar slot (`slot`, `kind` 0 spell/0x40 macro/0x80 item, `action`).
 #[no_mangle]
 pub extern "C" fn bn_net_action(index: u32, out: *mut BnNetAction) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -7160,6 +8853,7 @@ pub extern "C" fn bn_net_action(index: u32, out: *mut BnNetAction) -> u32 {
 /// entries (missed GO) expire after their duration plus a second.
 #[no_mangle]
 pub extern "C" fn bn_net_cast_state(caster: u64, out: *mut BnNetCast) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() {
         return 0;
     }
@@ -7193,6 +8887,7 @@ pub extern "C" fn bn_net_cast_state(caster: u64, out: *mut BnNetCast) -> u32 {
 /// Occupied inventory slots (equipment 0..18, backpack, equipped bags).
 #[no_mangle]
 pub extern "C" fn bn_net_inv_count() -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     inventory_rows(shared()).len() as u32
 }
 
@@ -7200,6 +8895,7 @@ pub extern "C" fn bn_net_inv_count() -> u32 {
 /// `bag`/`slot` feed `bn_net_send` kinds 11/12 unchanged.
 #[no_mangle]
 pub extern "C" fn bn_net_inv(out: *mut BnNetInvItem, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() || cap == 0 {
         return 0;
     }
@@ -7215,6 +8911,7 @@ pub extern "C" fn bn_net_inv(out: *mut BnNetInvItem, cap: u32) -> u32 {
 /// once the server has answered the entry's query.
 #[no_mangle]
 pub extern "C" fn bn_net_item_info(entry: u32, out: *mut BnNetItemInfo) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     if out.is_null() || entry == 0 {
         return 0;
     }

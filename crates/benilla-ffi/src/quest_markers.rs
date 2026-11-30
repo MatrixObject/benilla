@@ -270,6 +270,7 @@ pub const BN_MARKER_GREEN: u32 = 0x100;
 /// left the stream window). The host maps it through [`bn_quest_marker`].
 #[no_mangle]
 pub extern "C" fn bn_net_quest_status(guid: u64) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     net::ui_quest_status(guid).unwrap_or(u32::MAX)
 }
 
@@ -277,6 +278,7 @@ pub extern "C" fn bn_net_quest_status(guid: u64) -> u32 {
 /// `0` unknown (the green `!`).
 #[no_mangle]
 pub extern "C" fn bn_net_taxi_known(guid: u64) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     match net::ui_taxi_known(guid) {
         None => 0xFF,
         Some(true) => 1,
@@ -288,6 +290,7 @@ pub extern "C" fn bn_net_taxi_known(guid: u64) -> u32 {
 /// the NUL-terminated path, 0 when that status draws nothing.
 #[no_mangle]
 pub extern "C" fn bn_quest_marker(status: u32, out: *mut std::ffi::c_char, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let Some(path) = marker_model(status) else {
         return 0;
     };

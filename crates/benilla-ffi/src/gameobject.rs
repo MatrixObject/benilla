@@ -37,6 +37,22 @@ fn catalog(world: &mut BnWorld) -> Option<Arc<Catalog>> {
     Some(cat)
 }
 
+pub(crate) struct GoModel {
+    pub path: String,
+}
+
+pub(crate) fn model_of(world: &mut BnWorld, display_id: u32) -> Option<GoModel> {
+    let cat = catalog(world)?;
+    let path = cat.model_path(display_id)?;
+    Some(GoModel {
+        path: if path.to_ascii_lowercase().ends_with(".wmo") {
+            path.to_string()
+        } else {
+            m2_path(path)
+        },
+    })
+}
+
 /// `id|model=<path>` for one game object display, or 0 when the DBC has no row.
 #[no_mangle]
 pub extern "C" fn bn_gameobject_model(
@@ -45,24 +61,16 @@ pub extern "C" fn bn_gameobject_model(
     out: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
     // SAFETY: caller passes an exclusive, valid handle.
     let w = unsafe { &mut *world };
-    let Some(cat) = catalog(w) else {
+    let Some(model) = model_of(w, display_id) else {
         return 0;
     };
-    let Some(path) = cat.model_path(display_id) else {
-        return 0;
-    };
-    let lower = path.to_ascii_lowercase();
-    let model = if lower.ends_with(".wmo") {
-        path.to_string()
-    } else {
-        m2_path(path)
-    };
-    let line = format!("{display_id}|model={model}");
+    let line = format!("{display_id}|model={}", model.path);
     let bytes = line.as_bytes();
     let n = bytes.len().min(cap as usize - 1);
     // SAFETY: capacity checked above; the caller owns `cap` writable bytes.

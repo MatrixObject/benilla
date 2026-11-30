@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use benilla_formats::SpellDisplay;
 use benilla_protocol::messages::{ItemInfo, ItemSpellEntry, ObjectFields, PLAYER_SKILL_SLOTS};
 use benilla_ui::script::{ItemSetView, ItemTemplateView, PlayerReqState, UiScript};
 use benilla_ui::strings::Arg;
@@ -67,6 +68,7 @@ impl ItemVm {
                 script,
                 skill: &skill,
                 gender,
+                level: own.unit_level().unwrap_or(0),
             };
             let templates: Vec<(u32, ItemTemplateView)> = self
                 .pending
@@ -148,7 +150,8 @@ impl ItemVm {
 /// The active player's skill in a spell's `SkillLineAbility` line, bonuses included: the `$`
 /// engine's per-level terms scale by it (`0x5ea520` behind `0x6de040`). 0 without a line or a
 /// slot, which is the reference's answer for a spell outside every skill.
-fn spell_skill_value(cats: &Catalogs, own: &ObjectFields, spell_id: u32) -> u32 {
+/// The caster's skill in a spell's line, the `$` tokens' level.
+pub(crate) fn spell_skill_value(cats: &Catalogs, own: &ObjectFields, spell_id: u32) -> u32 {
     let Some(line) = cats.skills.as_ref().and_then(|c| c.spell_to_line(spell_id)) else {
         return 0;
     };
@@ -177,7 +180,7 @@ fn token_printf(template: &str, args: &[benilla_formats::TokenNumber]) -> String
 }
 
 /// The catalogs and player reads a tooltip view resolves its prose from.
-struct TooltipTables<'a> {
+pub(crate) struct TooltipTables<'a> {
     cats: &'a Catalogs,
     /// The VM, for the `GlobalStrings.lua` lookups its own tooltip would make.
     script: &'a UiScript,
@@ -185,11 +188,39 @@ struct TooltipTables<'a> {
     skill: &'a dyn Fn(u32) -> u32,
     /// `UNIT_FIELD_BYTES_0` byte 2, the `$g`/`$G` branch (`0x508214`).
     gender: u8,
+    /// `UNIT_FIELD_LEVEL`: the caster level `GetCastTime` (`0x52eb4d`) scales a row by.
+    level: u32,
 }
 
-impl TooltipTables<'_> {
-    fn global(&self, key: &str) -> Option<String> {
+impl<'a> TooltipTables<'a> {
+    /// The tables a spell or item tooltip resolves its prose from.
+    pub(crate) fn new(
+        cats: &'a Catalogs,
+        script: &'a UiScript,
+        skill: &'a dyn Fn(u32) -> u32,
+        gender: u8,
+        level: u32,
+    ) -> Self {
+        Self {
+            cats,
+            script,
+            skill,
+            gender,
+            level,
+        }
+    }
+    pub(crate) fn global(&self, key: &str) -> Option<String> {
         benilla_ui::strings::global(self.script.lua(), key)
+    }
+
+    /// The `$` tokens' level: the active player's skill in the spell's `SkillLineAbility` line.
+    pub(crate) fn skill_level_of(&self, spell_id: u32) -> u32 {
+        (self.skill)(spell_id)
+    }
+
+    /// The active player's own level, which `GetCastTime` scales a `SpellCastTimes` row by.
+    pub(crate) fn caster_level(&self) -> u32 {
+        self.level
     }
 
     fn spell_name(&self, id: u32) -> Option<String> {
@@ -203,12 +234,22 @@ impl TooltipTables<'_> {
     /// A spell's `$`-expanded description, the item builder's trigger text (`0x5075f0`); an empty
     /// one yields `None` and the caller drops the whole line, so an undescribed spell such as a
     /// key's "Opening" prints nothing.
-    fn spell_text(&self, id: u32) -> Option<String> {
+    pub(crate) fn spell_text(&self, id: u32) -> Option<String> {
+        self.expanded(id, |d| d.description.as_deref())
+    }
+
+    /// The same over `AuraDescription`, the aura tooltip's body (`0x52f880`). Its reading takes the
+    /// effect points with their modifiers off (`52f940`), which no modifier table changes.
+    pub(crate) fn spell_aura_text(&self, id: u32) -> Option<String> {
+        self.expanded(id, |d| d.aura_description.as_deref())
+    }
+
+    fn expanded(&self, id: u32, text: impl Fn(&SpellDisplay) -> Option<&str>) -> Option<String> {
         let spells = self.cats.spells.as_ref()?;
         let durations = self.cats.spell_durations.as_ref()?;
         let radii = self.cats.spell_radii.as_ref()?;
         let d = spells.get(id)?;
-        let desc = d.description.as_deref().filter(|t| !t.is_empty())?;
+        let desc = text(d).filter(|t| !t.is_empty())?;
         let global = |key: &str| self.global(key);
         let ctx = benilla_formats::TokenContext {
             durations,

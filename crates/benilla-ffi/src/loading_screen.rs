@@ -351,6 +351,7 @@ impl BnWorld {
 /// `edge`: 1 = Entry (picks the tip), 2 = Transfer, 3 = Snap, 4 = Blackout.
 #[no_mangle]
 pub extern "C" fn bn_loading_screen_edge(world: *mut BnWorld, edge: u32, map_id: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_UI);
     if world.is_null() {
         return 0;
     }
@@ -392,6 +393,7 @@ pub extern "C" fn bn_loading_screen_tick(
     dt: f32,
     out: *mut BnLoadingScreen,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_UI);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -417,6 +419,7 @@ pub extern "C" fn bn_loading_screen_tick(
 
 #[no_mangle]
 pub extern "C" fn bn_loading_screen_art(world: *mut BnWorld, buf: *mut c_char, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_UI);
     if world.is_null() {
         return 0;
     }
@@ -429,6 +432,7 @@ pub extern "C" fn bn_loading_screen_art(world: *mut BnWorld, buf: *mut c_char, c
 
 #[no_mangle]
 pub extern "C" fn bn_loading_screen_tip(world: *mut BnWorld, buf: *mut c_char, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_UI);
     if world.is_null() {
         return 0;
     }
@@ -445,6 +449,7 @@ pub extern "C" fn bn_loading_screen_tip_font(
     buf: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_UI);
     if world.is_null() {
         return 0;
     }

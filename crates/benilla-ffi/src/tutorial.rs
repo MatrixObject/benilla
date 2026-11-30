@@ -427,6 +427,10 @@ pub(crate) fn sync(script: &mut UiScript) {
     }
 }
 
+pub(crate) fn acknowledge(id: u32) {
+    lock().acknowledge(id);
+}
+
 /// After the VM tick, the app's `drain_tutorials`: the four verbs' writes, then every send.
 pub(crate) fn drain(script: &mut UiScript) {
     for id in script.take_tutorial_flag_requests() {

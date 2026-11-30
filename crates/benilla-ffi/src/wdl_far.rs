@@ -41,6 +41,7 @@ fn ensure_wdl(w: &mut BnWorld, map: &str) -> bool {
 /// `present_count` of the map's WDL, loading/caching it first. 0 = no file.
 #[no_mangle]
 pub extern "C" fn bn_wdl_present(world: *mut BnWorld, map: *const c_char) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_ADT);
     let (Some(w), Some(map)) = (unsafe { world.as_mut() }, cstr(map)) else {
         return 0;
     };
@@ -62,6 +63,7 @@ pub extern "C" fn bn_wdl_ring(
     out: *mut u32,
     cap_pairs: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_ADT);
     let (Some(w), Some(map)) = (unsafe { world.as_mut() }, cstr(map)) else {
         return 0;
     };
@@ -97,6 +99,7 @@ pub extern "C" fn bn_wdl_tile(
     icap: u32,
     counts: *mut u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_ADT);
     let (Some(w), Some(map)) = (unsafe { world.as_mut() }, cstr(map)) else {
         return 0;
     };

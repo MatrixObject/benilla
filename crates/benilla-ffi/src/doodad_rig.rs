@@ -351,6 +351,7 @@ pub extern "C" fn bn_doodad_rig_info(
     out: *mut u32,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
     if world.is_null() || model_path.is_null() {
         return 0;
     }
@@ -421,6 +422,7 @@ pub extern "C" fn bn_doodad_rig_pick(
     anim_id: u32,
     roll: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
     if world.is_null() || model_path.is_null() {
         return u32::MAX;
     }
@@ -461,6 +463,7 @@ pub extern "C" fn bn_doodad_rig_pose(
     out: *mut f32,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
     if world.is_null() || model_path.is_null() || out.is_null() {
         return 0;
     }
@@ -495,6 +498,7 @@ pub extern "C" fn bn_doodad_rig_pose(
 /// Returns 1 on success, 0 when there is no active tile or no such doodad.
 #[no_mangle]
 pub extern "C" fn bn_doodad_placement(world: *const BnWorld, i: u32, out: *mut f32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
     if world.is_null() || out.is_null() {
         return 0;
     }

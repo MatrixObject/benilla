@@ -8,7 +8,9 @@ fn main() {
     let world = bn_init(cdir.as_ptr());
     assert!(!world.is_null(), "bn_init");
     let cworld = world as *const BnWorld;
-    let model = r"Interface\Glues\Models\UI_MainMenu\UI_MainMenu.m2";
+    let model = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| r"Interface\Glues\Models\UI_MainMenu\UI_MainMenu.m2".to_string());
     let cpath = std::ffi::CString::new(model).unwrap();
     let groups = model_particles::bn_model_particle_group_count(cworld, cpath.as_ptr());
     println!("groups={groups}");
@@ -39,6 +41,13 @@ fn main() {
             cworld,
             cpath.as_ptr(),
             t,
+            0,
+            0.0,
+            0,
+            0,
+            0.0,
+            0.0,
+            0.0,
             buf.as_mut_ptr(),
             buf.len() as u32,
         ) as usize;
@@ -55,6 +64,11 @@ fn main() {
             .unwrap();
         }
         println!("== t={t} n={n} -> {fname}");
+        let streak = buf[..n]
+            .iter()
+            .filter(|q| q.tx != 0.0 || q.ty != 0.0 || q.tz != 0.0)
+            .count();
+        println!("  streak quads={streak} of {n}");
         for g in 0..groups as usize {
             let mut c = [f32::MAX; 4];
             let mut d = [f32::MIN; 4];

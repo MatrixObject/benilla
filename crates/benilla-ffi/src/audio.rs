@@ -1016,6 +1016,8 @@ impl Engine {
 
     /// A decoded one-shot, from the cache when this path has played before.
     fn sfx_data(&mut self, path: &str, amp: f32, looping: bool) -> Result<StaticSoundData, String> {
+        let _src = crate::mem_count::in_tag(crate::mem_count::T_SFX);
+
         let key = path.to_ascii_lowercase();
         let data = match self.sfx_cache.get(&key) {
             Some(d) => d.clone(),

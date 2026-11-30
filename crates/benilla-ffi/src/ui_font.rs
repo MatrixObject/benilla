@@ -618,6 +618,64 @@ pub fn rasterize_wrapped_gradient(
     rasterize_rows(&font, size, thick, outline, &laid, pitch, gradient)
 }
 
+/// [`rasterize_wrapped`] for a box that only ever shows one line: a string
+/// that would wrap past `wrap_px` is cut at the last whole character that
+/// fits before `"..."`, so a long target-frame name ellipsizes instead of
+/// spilling a second row. Hard `'\n'` still breaks rows and is cut the same
+/// way, one ellipsis per hard line.
+pub fn rasterize_wrapped_ellipsis(
+    chain: &benilla_formats::Chain,
+    font_path: &str,
+    size_px: f32,
+    outline: u32,
+    text: &str,
+    wrap_px: f32,
+    spacing_px: f32,
+    gradient: Option<(f32, f32)>,
+) -> Option<TextBitmap> {
+    let clean = strip_escapes(text);
+    if clean.trim().is_empty() || size_px <= 0.5 {
+        return None;
+    }
+    let font = font_for(chain, font_path)?;
+    let size = size_px.max(1.0);
+    let thick = outline >= 2;
+
+    let laid: String = if wrap_px > 1.0 {
+        let mut out = String::with_capacity(clean.len() + 16);
+        for (li, line) in clean.split('\n').enumerate() {
+            if li > 0 {
+                out.push('\n');
+            }
+            let rows = wrap_line(&font, size, thick, line, wrap_px, false);
+            if rows.len() <= 1 {
+                out.push_str(line);
+            } else {
+                let (_, first_end) = rows[0];
+                let head = line[..first_end].trim_end();
+                let mut cut: String = head.to_string();
+                loop {
+                    let cand = format!("{cut}...");
+                    let (_, widths) = shape(&font, size, thick, &cand);
+                    if widths[0] <= wrap_px || cut.is_empty() {
+                        out.push_str(&cand);
+                        break;
+                    }
+                    cut.pop();
+                }
+            }
+        }
+        out
+    } else {
+        clean
+    };
+
+    let sf = font.as_scaled(PxScale::from(size));
+    let line_h = (sf.ascent() - sf.descent() + sf.line_gap()).max(size);
+    let pitch = line_h + spacing_px.max(0.0);
+    rasterize_rows(&font, size, thick, outline, &laid, pitch, gradient)
+}
+
 /// `SetAlphaGradient`'s alpha at a drawn character: opaque before `start`, linear to 0 over
 /// `length`, matching `benilla-app`'s `ui_text` layout so the host raster and the VM agree.
 fn gradient_alpha(index: usize, start: f32, length: f32) -> f32 {

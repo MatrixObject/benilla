@@ -56,6 +56,7 @@ pub extern "C" fn bn_char_hair_texture(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -87,6 +88,7 @@ pub extern "C" fn bn_char_skin_extra_texture(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -128,6 +130,7 @@ pub extern "C" fn bn_char_model_slots(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
@@ -158,6 +161,7 @@ pub extern "C" fn bn_char_model_slots_gear(
     out: *mut u8,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() || cap == 0 || equip.is_null() {
         return 0;
     }
@@ -309,6 +313,98 @@ fn resolve_anim_slot(model: &benilla_m2::M2Model, id: u16) -> Option<u16> {
     }
 }
 
+/// The model at `path`'s authored window for an `AnimationData.dbc` id, as
+/// `(seq_index, start_ms, end_ms, duration_ms, looping)`. `None` when the archives have no such
+/// file or the model does not author the clip: the client's ownership test (`0x711960`), where the
+/// caller keeps its current sequence.
+pub(crate) fn anim_window(
+    w: &BnWorld,
+    path: &str,
+    anim_id: u16,
+) -> Option<(u32, u32, u32, u32, bool)> {
+    let cached = crate::m2_cached(&w.archives, path)?;
+    // The requested id, else its `PlayableAnimationLookup` substitute. An id the model does not
+    // author misses (the caller keeps its current sequence), as the client's ownership test does.
+    let slot = resolve_anim_slot(cached.format.model(), anim_id)?;
+    let a = benilla_formats::parse_m2_animations(&cached.bytes)
+        .into_iter()
+        .find(|a| a.seq_index == slot as usize)?;
+    Some((
+        a.seq_index as u32,
+        a.start_ms,
+        a.end_ms,
+        a.end_ms.saturating_sub(a.start_ms),
+        a.looping,
+    ))
+}
+
+/// The authored `move_speed` (`ModelAnimation+0x0c`, benilla-formats `AnimSequence::move_speed`) of
+/// the sequence each `AnimationData.dbc` id resolves to, in the order asked and one parse of the
+/// file; `0.0` where the file, the clip or the field is missing. A move-set clip plays at the
+/// mover's speed over this value (`0x5fe2f0`, the law benilla-app's `creature_anim/select.rs`
+/// applies as `scaled_rate`).
+pub(crate) fn anim_move_speeds(w: &BnWorld, path: &str, anim_ids: &[u16]) -> Vec<f32> {
+    let missing = || vec![0.0; anim_ids.len()];
+    let Some(cached) = crate::m2_cached(&w.archives, path) else {
+        return missing();
+    };
+    let anims = benilla_formats::parse_m2_animations(&cached.bytes);
+    anim_ids
+        .iter()
+        .map(|&anim_id| {
+            resolve_anim_slot(cached.format.model(), anim_id)
+                .and_then(|slot| {
+                    anims
+                        .iter()
+                        .find(|a| a.seq_index == slot as usize)
+                        .map(|a| a.move_speed)
+                })
+                .unwrap_or(0.0)
+        })
+        .collect()
+}
+
+/// `0x5fe2f0` for a body the middle layer does not drive: the rate a remote unit's base clip plays
+/// at, its server spline's speed over the authored `moveSpeed` of the sequence behind `anim_id`
+/// times the scale it is drawn at. 1× for every clip outside `RATE_SCALED_ANIMS` - which is
+/// checked before the model is parsed, so a
+/// standing town's units cost nothing - and for a body whose spline has run out. The reference
+/// scales the gait of every unit it draws, not only the local player's; the local player answers 0
+/// speed here because its mover already reports its own rate.
+#[no_mangle]
+pub extern "C" fn bn_unit_gait_rate(
+    world: *const BnWorld,
+    guid: u64,
+    model_path: *const std::os::raw::c_char,
+    anim_id: u32,
+    model_scale: f32,
+) -> f32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
+    if !crate::player::RATE_SCALED_ANIMS
+        .iter()
+        .any(|&id| u32::from(id) == anim_id)
+    {
+        return 1.0;
+    }
+    let speed = crate::net::unit_spline_speed(guid);
+    if speed <= 0.0 || model_scale <= 0.0 || world.is_null() || model_path.is_null() {
+        return 1.0;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return 1.0;
+    };
+    let w = unsafe { &*world };
+    let divisor = anim_move_speeds(w, p, &[anim_id as u16])
+        .first()
+        .copied()
+        .unwrap_or(0.0)
+        * model_scale;
+    if divisor <= 0.0 {
+        return 1.0;
+    }
+    speed / divisor
+}
+
 /// Look up a sequence by `AnimationData.dbc` id (0 Stand, 4 Walk, 5 Run,
 /// 16 AttackUnarmed, 91 Mount, …).
 ///
@@ -322,6 +418,7 @@ pub extern "C" fn bn_model_anim_by_id(
     anim_id: u32,
     out: *mut u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() {
         return 0;
     }
@@ -329,26 +426,15 @@ pub extern "C" fn bn_model_anim_by_id(
         return 0;
     };
     let w = unsafe { &*world };
-    let Some(cached) = crate::m2_cached(&w.archives, p) else {
-        return 0;
-    };
-    let model = cached.format.model();
-    // The requested id, else its `PlayableAnimationLookup` substitute. An id
-    // the model does not author misses (the caller keeps its current
-    // sequence), as the client's ownership test does.
-    let Some(slot) = resolve_anim_slot(model, anim_id as u16) else {
-        return 0;
-    };
-    let anims = benilla_formats::parse_m2_animations(&cached.bytes);
-    let Some(a) = anims.iter().find(|a| a.seq_index == slot as usize) else {
+    let Some((seq, start, end, dur, looping)) = anim_window(w, p, anim_id as u16) else {
         return 0;
     };
     unsafe {
-        *out.add(0) = a.seq_index as u32;
-        *out.add(1) = a.start_ms;
-        *out.add(2) = a.end_ms;
-        *out.add(3) = a.end_ms.saturating_sub(a.start_ms);
-        *out.add(4) = u32::from(a.looping);
+        *out.add(0) = seq;
+        *out.add(1) = start;
+        *out.add(2) = end;
+        *out.add(3) = dur;
+        *out.add(4) = u32::from(looping);
     }
     1
 }
@@ -362,6 +448,7 @@ pub extern "C" fn bn_model_anim_ids(
     out: *mut u32,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || model_path.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
@@ -386,6 +473,7 @@ pub extern "C" fn bn_model_anim_ids(
 /// constants. Returns bytes written (including the trailing NUL).
 #[no_mangle]
 pub extern "C" fn bn_anim_names(world: *mut BnWorld, out: *mut u8, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() || cap == 0 {
         return 0;
     }

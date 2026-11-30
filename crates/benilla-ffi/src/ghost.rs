@@ -47,6 +47,7 @@ pub extern "C" fn bn_ghost_look(
     out_alpha: *mut f32,
     out_tint: *mut u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out_alpha.is_null() || out_tint.is_null() {
         return 0;
     }

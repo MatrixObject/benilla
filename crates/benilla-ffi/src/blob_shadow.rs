@@ -76,6 +76,7 @@ fn self_sunlit() -> &'static AtomicU8 {
 /// `bn_unit_shadows` applies it to the next batch it builds.
 #[no_mangle]
 pub extern "C" fn bn_unit_shadows_self(b: u32) {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     self_sunlit().store(u8::from(b != 0), Ordering::Relaxed);
 }
 
@@ -140,6 +141,7 @@ fn shadow_box(
 /// collision scene is not up yet).
 #[no_mangle]
 pub extern "C" fn bn_unit_shadows(world: *mut BnWorld, out_tex: *mut c_char, tex_cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     let clear = || {
         held_verts()
             .lock()
@@ -287,6 +289,7 @@ pub extern "C" fn bn_unit_shadows(world: *mut BnWorld, out_tex: *mut c_char, tex
 /// `cap` 0 asks for the count without copying.
 #[no_mangle]
 pub extern "C" fn bn_unit_shadow_verts(out: *mut BnShadowVertex, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     let held = held_verts().lock().unwrap_or_else(|e| e.into_inner());
     let n = held.len();
     if out.is_null() || cap == 0 {

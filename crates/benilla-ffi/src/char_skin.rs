@@ -34,6 +34,7 @@ pub extern "C" fn bn_char_skin_rgba(
     out_w: *mut u32,
     out_h: *mut u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() || out_w.is_null() || out_h.is_null() || cap == 0 {
         return 0;
     }
@@ -122,6 +123,7 @@ pub extern "C" fn bn_char_skin_dressed(
     out_w: *mut u32,
     out_h: *mut u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() || out_w.is_null() || out_h.is_null() || cap == 0 {
         return 0;
     }
@@ -217,6 +219,7 @@ pub extern "C" fn bn_item_display_scan(
     out: *mut u32,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() || cap == 0 || layer > 7 {
         return 0;
     }
@@ -253,6 +256,7 @@ pub extern "C" fn bn_item_display_info(
     buf: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || buf.is_null() || cap == 0 {
         return 0;
     }

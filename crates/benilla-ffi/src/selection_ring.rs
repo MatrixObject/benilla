@@ -283,6 +283,7 @@ fn ring_box(
 /// [`bn_selection_ring_verts`], `0` when the client has no selection or lost the unit.
 #[no_mangle]
 pub extern "C" fn bn_selection_ring(world: *mut BnWorld, out: *mut BnSelectionRing) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || out.is_null() {
         return 0;
     }
@@ -384,6 +385,7 @@ pub extern "C" fn bn_selection_ring(world: *mut BnWorld, out: *mut BnSelectionRi
 /// the app pushes its own batch.
 #[no_mangle]
 pub extern "C" fn bn_selection_ring_verts(out: *mut BnEffectVertex, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     let held = held_verts().lock().unwrap_or_else(|e| e.into_inner());
     let n = held.len();
     if out.is_null() || cap == 0 {

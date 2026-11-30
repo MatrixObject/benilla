@@ -90,6 +90,7 @@ pub extern "C" fn bn_unit_helm_model(
     out_texture: *mut c_char,
     texture_cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || display_id == 0 {
         return 0;
     }
@@ -121,6 +122,7 @@ pub extern "C" fn bn_unit_cape_texture(
     out: *mut c_char,
     cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || display_id == 0 {
         return 0;
     }
@@ -155,6 +157,7 @@ pub extern "C" fn bn_unit_shoulder_model(
     out_right_texture: *mut c_char,
     right_texture_cap: u32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || display_id == 0 {
         return 0;
     }

@@ -13,6 +13,63 @@ use benilla_ui::script::ScriptValue;
 
 use crate::net;
 
+pub(crate) struct PendingTextEmote {
+    pub(crate) performer: u64,
+    pub(crate) text_id: u32,
+    pub(crate) target: String,
+    pub(crate) tries: u16,
+}
+
+pub(crate) fn flush_text_emotes() {
+    const NAME_MAX_TRIES: u16 = 120;
+    let pending = net::drain_text_emotes();
+    if pending.is_empty() {
+        return;
+    }
+    let Some(catalog) = net::ui_emote_texts() else {
+        return;
+    };
+    let names = net::ui_names();
+    let self_guid = net::ui_self_guid();
+    let your_name = net::ui_roster_name(self_guid);
+    let mut still = Vec::new();
+    for mut p in pending {
+        let performer_name = names
+            .get(&p.performer)
+            .cloned()
+            .or_else(|| net::ui_roster_name(p.performer));
+        if (performer_name.is_none() || your_name.is_none()) && p.tries < NAME_MAX_TRIES {
+            p.tries += 1;
+            still.push(p);
+            continue;
+        }
+        let (Some(performer_name), Some(your_name)) = (performer_name, your_name.as_deref()) else {
+            continue;
+        };
+        let Some(text) = catalog.compose(
+            p.text_id,
+            &benilla_formats::EmoteLine {
+                performer: &performer_name,
+                performer_is_you: p.performer == self_guid,
+                performer_female: net::ui_unit_female(p.performer),
+                target: &p.target,
+                your_name,
+            },
+        ) else {
+            continue;
+        };
+        net::push_chat_event(
+            "CHAT_MSG_TEXT_EMOTE",
+            vec![ScriptValue::Str(text), ScriptValue::Str(performer_name)],
+        );
+    }
+    net::requeue_text_emotes(still);
+}
+
+pub(crate) fn enqueue_text(guid: u64, text_id: u32, target: String) {
+    net::push_text_emote(guid, text_id, target);
+}
+
 /// The reference's event name for a wire type byte; `None` for a type it never sends as chat.
 fn event_name(chat_type: u8) -> Option<&'static str> {
     use benilla_protocol::messages as m;
@@ -88,6 +145,14 @@ pub(crate) fn enqueue(msg: &ChatMessage) {
     if msg.is_addon() {
         return;
     }
+    if crate::social::is_ignored(msg.sender_guid) {
+        if msg.chat_type == benilla_protocol::messages::CHAT_MSG_WHISPER {
+            let _ = crate::net::send_cmd(crate::net::Cmd::ChatIgnored {
+                guid: msg.sender_guid,
+            });
+        }
+        return;
+    }
     let names = net::ui_names();
     // A monster line carries its name in the packet; a player line is the guid `queue_player_names`
     // asked for, and an unanswered one prints with no name rather than holding the line.
@@ -101,8 +166,20 @@ pub(crate) fn enqueue(msg: &ChatMessage) {
         String::new()
     };
     let channel = msg.channel.clone().unwrap_or_default();
+    // The wire gate (`0x49d5e4-0x49d606`): only the monster and battleground-system types get the
+    // `$` expander, over the addressee or, with none, the sender. Player chat is verbatim.
+    let text = if benilla_protocol::messages::MACRO_EXPANDED_TYPES.contains(&msg.chat_type) {
+        let subject = if msg.target_guid != 0 {
+            msg.target_guid
+        } else {
+            msg.sender_guid
+        };
+        crate::npc_text::substitute_subject(&msg.text, subject)
+    } else {
+        msg.text.clone()
+    };
     let args = vec![
-        ScriptValue::Str(msg.text.clone()),
+        ScriptValue::Str(text),
         ScriptValue::Str(sender),
         ScriptValue::Str(language_name(msg.language).to_string()),
         ScriptValue::Str(channel.clone()),

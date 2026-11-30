@@ -50,6 +50,7 @@ pub extern "C" fn bn_model_mat_anim(
     elapsed: f64,
     out: *mut f32,
 ) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_CHAR);
     if world.is_null() || model.is_null() || out.is_null() {
         return 0;
     }
