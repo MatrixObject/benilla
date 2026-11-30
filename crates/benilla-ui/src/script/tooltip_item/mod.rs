@@ -793,7 +793,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // subclass), so a worn shield makes offset 2 nil for a one-hand weapon and a worn wand compares
     // against a bow. One value on every non-raising path: the number 1 (`lua_pushnumber`) or nil.
     // A bad `this` or a non-number index raises; a missing `offset` is 1, one of 0 or less is nil.
-    // An uncached template answers nil and fires the query, as in the reference.
+    // Deviation: the reference answers nil while the template is in flight; the row's stat head
+    // keeps first-hover comparison visible.
     m.set(
         "SetMerchantCompareItem",
         lua.create_function(
@@ -831,18 +832,26 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
 
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let row = row as usize;
-                let Some(item_id) = ({
+                let Some(row) = ({
                     let model = lua.app_data_ref::<Model>().expect("model app_data");
                     model
                         .merchant
                         .as_ref()
                         .and_then(|m| m.items.get(row))
-                        .map(|it| it.item_id)
+                        .cloned()
                 }) else {
                     return Ok(Value::Nil);
                 };
-                let Some(offered) = view_of(lua, item_id) else {
-                    return Ok(Value::Nil);
+                let offered = match view_of(lua, row.item_id) {
+                    Some(offered) => offered,
+                    None => {
+                        let head = row.stats.unwrap_or_default();
+                        ItemTemplateView {
+                            class: head.class,
+                            inventory_type: head.inventory_type,
+                            ..Default::default()
+                        }
+                    }
                 };
 
                 compare_against_worn(lua, &this, h, &offered, left)

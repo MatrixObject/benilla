@@ -18,6 +18,7 @@ fn main() -> anyhow::Result<()> {
         .enumerate()
     {
         let now = e.params.sample(None, 0.0, 0.0);
+        let rate = e.timing.rate(Some(0), 0.0, 0.0);
         println!(
             "emitter {i}: bone {:>3} flags {:#06x} model_space={} pos ({:.4},{:.4},{:.4}) blend {:?} \
              shape {:?} speed {:.4}±{:.4} grav {:.4} life {:.4} tex {:?}",
@@ -34,6 +35,23 @@ fn main() -> anyhow::Result<()> {
             now.gravity,
             now.lifespan,
             e.texture,
+        );
+        println!(
+            "  rate {rate:.3}/s size keys {:?} twinkle {:.3}..{:.3} vis {:.3} spd {:.3} \
+             cells {}x{} head_tail {} drag {:.3} area {:.3}/{:.3} vrange {:.3} hrange {:.3}",
+            e.over_life.scale,
+            e.twinkle_min,
+            e.twinkle_max,
+            e.twinkle_percent,
+            e.twinkle_speed,
+            e.tile_rows,
+            e.tile_cols,
+            e.head_tail,
+            e.drag,
+            now.area_length,
+            now.area_width,
+            now.vertical_range,
+            now.horizontal_range,
         );
     }
     Ok(())

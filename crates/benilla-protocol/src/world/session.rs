@@ -491,6 +491,25 @@ impl WorldSession {
         )
     }
 
+    /// Use an item on a GameObject, the key arm of `CMSG_USE_ITEM`.
+    pub fn use_item_on_object(
+        &mut self,
+        bag_index: u8,
+        slot: u8,
+        spell_slot: u8,
+        target: u64,
+    ) -> Result<()> {
+        self.send(
+            opcode::CMSG_USE_ITEM,
+            &messages::use_item(
+                bag_index,
+                slot,
+                spell_slot,
+                messages::UseItemTarget::Object(target),
+            ),
+        )
+    }
+
     /// Open an item by bag position (`CMSG_OPEN_ITEM`).
     pub fn open_item(&mut self, bag_index: u8, slot: u8) -> Result<()> {
         self.send(

@@ -38,6 +38,9 @@ pub enum HeldInput {
     TurnOrAction,
     /// `0x2`, `CameraOrSelectOrMoveStart`/`Stop` (`0x514190`/`0x5141d0`), the left button's.
     CameraOrSelectOrMove,
+    /// Deviation: 1.12 has no held swim-ascent bit; the host's Space binding uses this channel
+    /// for continuous ascent while `Jump()` keeps its stock one-shot ground/breach role.
+    Ascend,
 }
 
 /// A one-shot command, fired as its key fires it.
@@ -229,6 +232,27 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             })?,
         )?;
     }
+    // Deviation: 1.12's Space is a one-shot swim breach; the host keeps that Jump edge and
+    // adds a held ascent channel so holding Space swims upward instead of leaping once.
+    g.set(
+        "JumpOrAscendStart",
+        lua.create_function(|lua, _: MultiValue| {
+            if gate(lua) {
+                push(lua, BindingInput::Start(HeldInput::Ascend));
+                push(lua, BindingInput::Fire(FiredInput::Jump));
+            }
+            Ok(())
+        })?,
+    )?;
+    g.set(
+        "AscendStop",
+        lua.create_function(|lua, _: MultiValue| {
+            if gate(lua) {
+                push(lua, BindingInput::Stop(HeldInput::Ascend));
+            }
+            Ok(())
+        })?,
+    )?;
     // `IsMouselooking()` (`0x514270`): `[InputControl+4] & 1`, the TurnOrAction channel, not the
     // camera's freelook bit; 1 or nil (`0x514280`/`0x514293`).
     g.set(

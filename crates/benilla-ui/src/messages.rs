@@ -21,6 +21,19 @@ pub enum MsgKind {
     Error,
 }
 
+impl MsgKind {
+    /// The UI event that shows the line, for a runtime whose UI is the stock frames: `0xe1` yellow
+    /// and `0xe0` red, the two `AddErrorMessage` colours. [`Self::Chat`] has no event — the line
+    /// goes through the composer `0x49a870` as `CHAT_MSG_SYSTEM` on the record's `chat_type`.
+    pub fn error_event(self) -> Option<&'static str> {
+        match self {
+            Self::Chat => None,
+            Self::Info => Some("UI_INFO_MESSAGE"),
+            Self::Error => Some("UI_ERROR_MESSAGE"),
+        }
+    }
+}
+
 /// One row of `0xb4b498`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageRecord {

@@ -179,6 +179,8 @@ pub(crate) struct SpellWait {
     fallback_name: Option<String>,
     opts: SpellRenderOpts,
     remaining: Option<String>,
+    /// The talent lines a `SetTalent` render interleaves; `None` for a plain spell render.
+    talent: Option<TalentLines>,
     drawn: Drawn,
 }
 
@@ -231,6 +233,19 @@ fn answer_wait(lua: &Lua, h: FrameHandle, spell_id: u32, alt_caster: bool) -> ml
     };
     clear_silent(lua, h);
     let this = frame_wrapper(lua, id)?;
+    // A talent render's next-rank row is read from the store the answer just filled (`0x52b2cd`):
+    // the hover asked both ranks, so its text is first available here.
+    let talent = wait.talent.map(|mut t| {
+        if t.next_desc.is_none() && t.next_spell != 0 {
+            t.next_desc = lua
+                .app_data_ref::<Model>()
+                .expect("model app_data")
+                .spell_tooltips
+                .get(&t.next_spell)
+                .map(|v| v.description.clone());
+        }
+        t
+    });
     fill_spell(
         lua,
         &this,
@@ -239,6 +254,7 @@ fn answer_wait(lua: &Lua, h: FrameHandle, spell_id: u32, alt_caster: bool) -> ml
         wait.fallback_name,
         wait.opts,
         wait.remaining,
+        talent,
     )
     .map(|_| ())
 }
@@ -492,25 +508,18 @@ pub(super) fn set_spell_with_talent(
     if talent.next_desc.is_none() {
         super::talent::ask_next_rank(lua, talent.next_spell);
     }
-    match spell_view_of(lua, spell_id, false) {
-        Some(v) => {
-            render_spell(
-                lua,
-                this,
-                &v,
-                SpellRenderOpts::default(),
-                None,
-                Some(&talent),
-            )?;
-        }
-        None => {
-            // No view yet: the rank line alone until the next hover.
-            if let Some(rank) = &talent.rank_line {
-                append_line(lua, this, (rank.clone(), WHITE), None, false)?;
-            }
-        }
-    }
-    super::tooltip::show_or_hide_empty(lua, h);
+    // The rank line is the fallback, and the wait re-renders this hover once the view lands: the
+    // reference builds the whole tooltip synchronously from its spell cache (`0x52e610`).
+    fill_spell(
+        lua,
+        this,
+        h,
+        spell_id,
+        talent.rank_line.clone(),
+        SpellRenderOpts::default(),
+        None,
+        Some(talent),
+    )?;
     Ok(())
 }
 
@@ -555,7 +564,7 @@ pub(super) fn set_spell_flagged(
 ) -> mlua::Result<bool> {
     let h = frame_handle_of(lua, this)?;
     clear(lua, h);
-    fill_spell(lua, this, h, spell_id, fallback_name, opts, remaining)
+    fill_spell(lua, this, h, spell_id, fallback_name, opts, remaining, None)
 }
 
 /// Fill a cleared tooltip with the spell's view, or with the fallback name and a wait on the ask.
@@ -567,9 +576,10 @@ fn fill_spell(
     fallback_name: Option<String>,
     opts: SpellRenderOpts,
     remaining: Option<String>,
+    talent: Option<TalentLines>,
 ) -> mlua::Result<bool> {
     let live = match spell_view_of(lua, spell_id, opts.alt_caster) {
-        Some(v) => render_spell(lua, this, &v, opts, remaining, None)?,
+        Some(v) => render_spell(lua, this, &v, opts, remaining, talent.as_ref())?,
         None => {
             if let Some(name) = fallback_name.clone() {
                 append_line(lua, this, (name, WHITE), None, false)?;
@@ -585,6 +595,7 @@ fn fill_spell(
                         fallback_name,
                         opts,
                         remaining,
+                        talent,
                         drawn,
                     },
                 );
