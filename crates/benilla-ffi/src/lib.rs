@@ -11259,7 +11259,12 @@ pub extern "C" fn bn_ui_dump_begin() -> u32 {
             let (gen, dirty) = s.dump_dirty_snapshot();
             let force = UI_DUMP_FORCE_FULL.with(|f| f.replace(false));
             let last = UI_DUMP_LAST_GEN.with(|g| g.get());
-            let full = force || dirty.is_none() || last != gen;
+            // The glue VM is the menu (login, character select, realm list). Its tree is small
+            // (~770 frames) and its screens fade in and out every frame, so a patch that missed
+            // one alpha write left the screen frozen half-transparent. The menu dumps whole, as
+            // before the incremental dump existed; the world (InGame) keeps the patch path.
+            let menu = s.vm_kind() == benilla_ui::script::VmKind::Glue;
+            let full = force || menu || dirty.is_none() || last != gen;
             let mode = if full { "F" } else { "P" };
             let table = if full {
                 "{}".to_string()
