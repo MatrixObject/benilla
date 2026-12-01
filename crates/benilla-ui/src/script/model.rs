@@ -166,6 +166,16 @@ pub(crate) struct Model {
     pub(crate) msg_swept: std::collections::HashMap<crate::widget::FrameHandle, (u64, u64)>,
     /// Lines the message sweep hashed; a settled second sweep hashes none.
     pub(crate) msg_lines_hashed: u64,
+    /// The dump's write-side dirty set: named frames whose rows (F/B/R) may have moved since the
+    /// last dump, so the next dump serialises only these (the host merges the patch over its last
+    /// full tree). `None` is "every frame" — a write that could not name its frame (`give_up_naming`,
+    /// a font object) makes the next dump full. Anonymous frames carry no name to key on and are
+    /// always serialised. Cleared by [`Self::take_dump_dirty`] at a dump's begin.
+    pub(crate) dump_dirty: Option<HashSet<String>>,
+    /// Bumped whenever the set or order of frames the dump's walk visits can change: a frame
+    /// created, or an effective show/hide, or a reparent. The next dump after a bump is full —
+    /// a patch can only rewrite blocks the previous full dump established, in their order.
+    pub(crate) struct_gen: u64,
     /// Layout ids whose next resolve stores the rect without the keep test
     /// ([`crate::layout::keeps_rect`]), the reference's resolved bit cleared: a frame whose
     /// effective scale moved (`0x768360`), whose regions follow it, and a FontString whose new
@@ -1320,6 +1330,8 @@ impl Model {
             measure_dirty: None,
             msg_swept: std::collections::HashMap::new(),
             msg_lines_hashed: 0,
+            dump_dirty: None,
+            struct_gen: 0,
             layout_verify_recheck: false,
             layout_derives: 0,
             layout_scope: super::layout::LayoutScope::default(),
@@ -1957,9 +1969,74 @@ impl Model {
         }
     }
 
+    // ── The dump's dirty set (the incremental dump's write side) ──────────────────────────────
+    //
+    // Every write that can move a dump row marks the frame whose block carries it (a frame's F/B
+    // rows and its regions' R rows ride one block). The dump then serialises only marked frames
+    // and the host splices them over its last full tree; a write that cannot name its frame
+    // clears the set to `None`, which makes the next dump full. Conservative by design: a mark
+    // for a write that moved nothing costs one frame's serialisation, never a stale row.
+
+    /// Frame `h`'s rows may have changed. Unnamed frames have no key and are always serialised
+    /// by the dump, so they need no mark.
+    pub(crate) fn mark_dump_dirty_frame(&mut self, h: FrameHandle) {
+        if self.dump_dirty.is_none() {
+            return; // already "everything"
+        }
+        let Some(name) = self.arena.frame(h).and_then(|f| f.name.clone()) else {
+            return;
+        };
+        if let Some(set) = self.dump_dirty.as_mut() {
+            set.insert(name);
+        }
+    }
+
+    /// [`Self::mark_dump_dirty_frame`] for region `rh`, whose rows ride its owner's block.
+    pub(crate) fn mark_dump_dirty_region(&mut self, rh: RegionHandle) {
+        if self.dump_dirty.is_none() {
+            return;
+        }
+        let Some(owner) = self.arena.region(rh).map(|r| r.owner) else {
+            return;
+        };
+        self.mark_dump_dirty_frame(owner);
+    }
+
+    /// [`Self::mark_dump_dirty_frame`] for layout id `id`, a frame's or a region's (the region's
+    /// owner's block).
+    pub(crate) fn mark_dump_dirty_id(&mut self, id: u32) {
+        if self.dump_dirty.is_none() {
+            return;
+        }
+        if let Some(&h) = self.id_to_frame.get(&id) {
+            self.mark_dump_dirty_frame(h);
+        } else if let Some(&rh) = self.id_to_region.get(&id) {
+            self.mark_dump_dirty_region(rh);
+        }
+    }
+
+    /// A write that could not name its frame: the next dump serialises everything.
+    pub(crate) fn mark_dump_dirty_all(&mut self) {
+        self.dump_dirty = None;
+    }
+
+    /// The dump's frame walk may visit a different set or order of frames than the last full
+    /// dump established (a create, an effective show/hide, a reparent): the next dump is full.
+    pub(crate) fn bump_struct_gen(&mut self) {
+        self.struct_gen = self.struct_gen.wrapping_add(1);
+    }
+
+    /// Hand the dump its snapshot and re-arm the set empty: writes during the (sliced, several
+    /// ticks long) dump land in the fresh set and reach the next one. `None` in the answer means
+    /// "everything changed" — the caller's dump is full either way.
+    pub(crate) fn take_dump_dirty(&mut self) -> Option<HashSet<String>> {
+        std::mem::replace(&mut self.dump_dirty, Some(HashSet::new()))
+    }
+
     /// Invalidate node `id` (`0x7680e0(0)`): queued for the next resolve, or, while it is deferred,
     /// held pending, its invalidate passing to what anchors to it once (`0x768169`–`0x76819c`).
     pub(crate) fn queue_invalidate(&mut self, id: u32) {
+        self.mark_dump_dirty_id(id);
         if self.node_deferred(id) {
             self.hold_invalidated(id, false);
         } else {
@@ -1971,6 +2048,7 @@ impl Model {
     /// [`Self::queue_invalidate`] for a write that also clears the node's resolved bit, whose
     /// resolve then stores without the keep test ([`Self::layout_force`]).
     pub(crate) fn queue_force(&mut self, id: u32) {
+        self.mark_dump_dirty_id(id);
         if self.node_deferred(id) {
             self.hold_invalidated(id, true);
         } else {
@@ -2314,7 +2392,12 @@ impl Model {
     /// (`0x77fcb0` → `0x77fce6`) or defers (`0x77fc60` → `0x77fc82`).
     pub(crate) fn set_region_hidden(&mut self, rh: RegionHandle, hidden: bool) {
         let was = self.region_draws(rh);
+        let had = self.region_data.get(&rh).is_some_and(|d| d.hidden);
         self.region_data.entry(rh).or_default().hidden = hidden;
+        if had != hidden {
+            // The region's row enters or leaves its owner's block (`dump_one` skips a hidden one).
+            self.mark_dump_dirty_region(rh);
+        }
         self.note_region_draw(rh, was);
     }
 
@@ -2523,6 +2606,7 @@ impl Model {
 
     /// Names `rh` on the measure ledger for a write that may move its measure key.
     pub(crate) fn touch_measure(&mut self, rh: RegionHandle) {
+        self.mark_dump_dirty_region(rh);
         if let Some(list) = &mut self.measure_dirty {
             list.push(rh);
         }
@@ -2531,6 +2615,8 @@ impl Model {
     /// A measure-key write that names no region, such as a font object: the next sweep walks all.
     pub(crate) fn touch_measure_all(&mut self) {
         self.measure_dirty = None;
+        // Which FontStrings a font object reaches is not named here; their rows may all move.
+        self.mark_dump_dirty_all();
     }
 
     /// Names a frame without bumping the epoch, for the resolve's own tooltip pre-pass: a bump
@@ -2571,6 +2657,7 @@ impl Model {
         if let Some(list) = &mut self.layout_touched {
             list.push(id);
         }
+        self.mark_dump_dirty_id(id);
         self.bump_layout_epoch();
     }
 
@@ -2584,6 +2671,8 @@ impl Model {
             );
         }
         self.layout_touched = None;
+        // The write moved layout no ledger names: every frame's rect may have followed.
+        self.mark_dump_dirty_all();
     }
 
     /// Bumps tier 1's counter, reopening the gate; `layout_touched` decides how much it derives.

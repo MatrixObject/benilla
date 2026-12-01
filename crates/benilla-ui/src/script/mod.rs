@@ -613,6 +613,83 @@ fn install_framescript(vm: VmKind) -> mlua::Result<Lua> {
     Ok(lua)
 }
 
+/// What a Lua method call may move in the dump's rows: every `Set*`, `Add*`, `Clear*`, `Append*`
+/// and the visibility pair. The rest are reads (`Get*`/`Is*`) or verbs that touch no dumped
+/// field, and wrapping them would keep every frame dirty forever.
+fn is_dump_mutator(name: &str) -> bool {
+    name.starts_with("Set")
+        || name.starts_with("Add")
+        || name.starts_with("Clear")
+        || name.starts_with("Append")
+        || matches!(name, "Show" | "Hide")
+}
+
+/// Wrap every mutating method in the five widget method tables so a call marks its receiver's
+/// frame dirty — the incremental dump's write-side signal. The layout setters already mark
+/// through the model's invalidate path; these are the paint and state writes that do not
+/// (`SetAlpha`, `SetVertexColor`, `SetFrameStrata`, `SetValue`, `SetTexture`, ...), plus
+/// `Show`/`Hide` for belt and braces over [`super::visibility::set_shown`]'s own mark. One wrap
+/// per table entry, so the cross-widget identity the tables hold (`WorldFrame.GetHeight ==
+/// someTexture.GetHeight`) is untouched: each function lives in exactly one table.
+fn wrap_dump_mutators(lua: &Lua) -> mlua::Result<()> {
+    use mlua::Table;
+
+    const TABLES: [&str; 5] = [
+        REG_FRAME_METHODS,
+        REG_REGION_METHODS,
+        REG_TEXTURE_METHODS,
+        REG_FONTSTRING_METHODS,
+        REG_TITLE_METHODS,
+    ];
+    for key in TABLES {
+        let table: Table = lua.named_registry_value(key)?;
+        wrap_dump_mutators_in(lua, &table)?;
+    }
+    Ok(())
+}
+
+/// [`wrap_dump_mutators`] over one method table: the five core tables above, plus each kind's own
+/// table as [`super::object::frame_meta_for`] links it into a frame's lookup (`SetValue` on a
+/// StatusBar lives there, outside the core five).
+fn wrap_dump_mutators_in(lua: &Lua, table: &mlua::Table) -> mlua::Result<()> {
+    use mlua::{Function, MultiValue, Table, Value};
+
+    let mut wrap: Vec<(String, Function)> = Vec::new();
+    for pair in table.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        let (Value::String(name), Value::Function(func)) = (&k, &v) else {
+            continue;
+        };
+        let name = name.to_str()?.to_owned();
+        // The region map's shared function is installed into all five tables as ONE identity
+        // (`WorldFrame.GetHeight == someTexture.GetHeight`) and wrapping it per table would
+        // split it. Its mutators are layout verbs — `SetParent`, `SetWidth`, `SetPoint` and
+        // the rest — which already mark through the model's invalidate path.
+        if REGION_MAP_METHODS.contains(&name.as_str()) {
+            continue;
+        }
+        if is_dump_mutator(&name) {
+            wrap.push((name, func.clone()));
+        }
+    }
+    for (name, func) in wrap {
+        let wrapped = lua.create_function(move |lua, args: MultiValue| {
+            // Mark before the call: a method that raises still wrote what it got to, and a
+            // mark for nothing costs one frame's serialisation, never a stale row.
+            if let Some(Value::Table(this)) = args.iter().next() {
+                if let Ok(id) = object::decode_id(this) {
+                    if let Ok(Some(mut model)) = lua.try_app_data_mut::<Model>() {
+                        model.mark_dump_dirty_id(id);
+                    }
+                }
+            }
+            func.call::<MultiValue>(args)
+        })?;
+        table.set(name, wrapped)?;
+    }
+    Ok(())
+}
+
 /// The in-game surface: everything `UI_Init` registers past the shared registrars (`0x490250` and
 /// the calls around it), the in-game widget types' method tables among it.
 fn install_in_game(lua: &Lua) -> mlua::Result<()> {
@@ -712,6 +789,7 @@ impl UiScript {
     pub fn new() -> mlua::Result<UiScript> {
         let lua = install_framescript(VmKind::InGame)?;
         install_in_game(&lua)?;
+        wrap_dump_mutators(&lua)?;
         Ok(Self::host(lua))
     }
 
@@ -723,6 +801,7 @@ impl UiScript {
     pub fn new_glue() -> mlua::Result<UiScript> {
         let lua = install_framescript(VmKind::Glue)?;
         glue::install(&lua)?;
+        wrap_dump_mutators(&lua)?;
         Ok(Self::host(lua))
     }
 
@@ -1069,6 +1148,23 @@ impl UiScript {
             .iter_frames()
             .find(|(_, f)| f.name.as_deref() == Some(name) && f.effective_visible)
             .map(|(_, f)| f.effective_alpha)
+    }
+
+    /// The incremental dump's snapshot: the frame-walk generation and the dirty frames, with the
+    /// set re-armed empty so writes during the (sliced, several ticks long) dump reach the next
+    /// one. `None` in the dirty answer is "every frame" — a write that could not name its frame
+    /// — and the caller's dump is full either way.
+    pub fn dump_dirty_snapshot(&self) -> (u64, Option<Vec<String>>) {
+        let mut model = self.model_mut();
+        let gen = model.struct_gen;
+        let dirty = model.take_dump_dirty().map(|set| set.into_iter().collect());
+        (gen, dirty)
+    }
+
+    /// Force the next dump to be full: the host's periodic safety net against a write path that
+    /// never marked itself (an engine-side writer, a missed setter).
+    pub fn force_dump_full(&self) {
+        self.model_mut().dump_dirty = None;
     }
 
     /// The layout drain (`0x768ed0`), which [`Self::tick`] runs before and after its walk: resolve

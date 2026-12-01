@@ -14,6 +14,11 @@ const BEYOND_1_12: &[&str] = &[
     // addon reaches the globals with `getfenv(0)`); ours does, as our `getglobal`/`setglobal` are
     // written over it.
     "_G",
+    // The host's held-ascent channel (`input_verbs.rs`): 1.12's Space is a one-shot swim breach,
+    // the host keeps that Jump edge and adds the held channel so holding Space swims upward
+    // instead of leaping once. An addon feature-detecting these takes no 1.12 path.
+    "JumpOrAscendStart",
+    "AscendStop",
 ];
 
 /// `reference/lua_globals.tsv`'s names.

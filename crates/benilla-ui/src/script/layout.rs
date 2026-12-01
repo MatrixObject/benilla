@@ -990,6 +990,12 @@ impl UiScript {
         };
         let fp = (!incremental).then(|| Self::derive_layout_graph(model, &mut pre));
 
+        // The dump's dirty set, borrowed apart from the destructure below: every branch that
+        // stores or drops a rect marks the frame whose block carries it (a region's row rides its
+        // owner's block, so both answer with the owner's name). The dump serialises only marked
+        // frames; a rect that moved and was not marked would freeze on screen until the next
+        // full dump, so these stores are the geometry write's mark.
+        let dump_dirty = &mut model.dump_dirty;
         let Model {
             arena,
             layout_inputs,
@@ -1417,11 +1423,23 @@ impl UiScript {
                         if resolved.get(&h) != Some(&r) {
                             resolved.insert(h, r);
                             changed = true;
+                            if let (Some(set), Some(name)) = (
+                                dump_dirty.as_mut(),
+                                arena.frame(h).and_then(|f| f.name.clone()),
+                            ) {
+                                set.insert(name);
+                            }
                         }
                     }
                     None => {
                         if resolved.remove(&h).is_some() {
                             changed = true;
+                            if let (Some(set), Some(name)) = (
+                                dump_dirty.as_mut(),
+                                arena.frame(h).and_then(|f| f.name.clone()),
+                            ) {
+                                set.insert(name);
+                            }
                         }
                     }
                 }
@@ -1464,11 +1482,29 @@ impl UiScript {
                             if region_resolved.get(&rh) != Some(&kept) {
                                 region_resolved.insert(rh, kept);
                                 changed = true;
+                                if let (Some(set), Some(name)) = (
+                                    dump_dirty.as_mut(),
+                                    arena
+                                        .region(rh)
+                                        .and_then(|r| arena.frame(r.owner))
+                                        .and_then(|f| f.name.clone()),
+                                ) {
+                                    set.insert(name);
+                                }
                             }
                         }
                         None => {
                             if region_resolved.remove(&rh).is_some() {
                                 changed = true;
+                                if let (Some(set), Some(name)) = (
+                                    dump_dirty.as_mut(),
+                                    arena
+                                        .region(rh)
+                                        .and_then(|r| arena.frame(r.owner))
+                                        .and_then(|f| f.name.clone()),
+                                ) {
+                                    set.insert(name);
+                                }
                             }
                         }
                     }
@@ -1542,6 +1578,15 @@ impl UiScript {
                     // resolve wrote (`0x770670`), as its emit checks only its texture (`0x7706e0`).
                     if let Some(last) = region_resolved.remove(&rh) {
                         changed = true;
+                        if let (Some(set), Some(name)) = (
+                            dump_dirty.as_mut(),
+                            arena
+                                .region(rh)
+                                .and_then(|r| arena.frame(r.owner))
+                                .and_then(|f| f.name.clone()),
+                        ) {
+                            set.insert(name);
+                        }
                         if !is_fontstring {
                             region_kept.insert(rh, last);
                         }
@@ -1559,6 +1604,15 @@ impl UiScript {
                 if region_resolved.get(&rh) != Some(&rect) {
                     region_resolved.insert(rh, rect);
                     changed = true;
+                    if let (Some(set), Some(name)) = (
+                        dump_dirty.as_mut(),
+                        arena
+                            .region(rh)
+                            .and_then(|r| arena.frame(r.owner))
+                            .and_then(|f| f.name.clone()),
+                    ) {
+                        set.insert(name);
+                    }
                 }
                 region_kept.remove(&rh);
             }

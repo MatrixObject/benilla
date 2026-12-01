@@ -148,7 +148,12 @@ const NOT_YET_ANSWERED: &[(&str, &str, &str)] = &[
 ];
 
 /// Methods answered here that 1.12 does not register on that class, each with why it stays.
-const ALLOWED_BEYOND: &[(&str, &str, &str)] = &[];
+const ALLOWED_BEYOND: &[(&str, &str, &str)] = &[
+    // Not a stock 1.12 method (`region/paint.rs`): the client applies the write-on reveal inside
+    // its own glyph pass, so the host dump needs `GetAlphaGradient` to carry the progress and
+    // repaint it. `SetAlphaGradient` itself is 1.12's, on FontString only.
+    ("GetAlphaGradient", "FontString", "the host dump reads the write-on reveal"),
+];
 
 /// The reference's widget rows, `table_va -> {name}`.
 fn reference_tables() -> BTreeMap<String, BTreeSet<String>> {

@@ -355,6 +355,8 @@ fn create_region(
             .create_region(owner, kind, dl, 0)
             .ok_or_else(|| mlua::Error::runtime("CreateTexture/FontString: dead owner frame"))?;
         model.region_data.insert(rh, RegionData::default());
+        // The owner's block gains a row the previous full dump never established.
+        model.mark_dump_dirty_frame(owner);
         model.region_id(rh)
     };
 

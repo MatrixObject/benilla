@@ -483,6 +483,10 @@ fn frame_meta_for(lua: &Lua, kind: Option<FrameKind>) -> mlua::Result<Table> {
         let link = lua.create_table()?;
         link.set("__index", below)?;
         own.set_metatable(Some(link))?;
+        // The kind's own verbs (`SetValue`, `SetStatusBarColor`, `SetHyperlink`) live here,
+        // outside the five core tables: mark their writes for the incremental dump as the
+        // table links in (once per kind's first build — the metas cache above gates this).
+        super::wrap_dump_mutators_in(lua, &own)?;
         below = own;
     }
     let meta = lua.create_table()?;
@@ -641,6 +645,9 @@ pub(super) fn create_frame(
         }
         let id = model.frame_id(h);
         model.layout_inputs.entry(h).or_default();
+        // A new frame joins the dump's walk (immediately if it is effectively visible, and its
+        // order for every later show), so the next dump must be full.
+        model.bump_struct_gen();
         // The builder's pre-load and post-load hooks (`0x6ee4d6`, `0x6ee4ea`): a frame born hidden
         // is deferred, as a hidden parent leaves it. A template's load opens its own window.
         model.layout_load_begin(h);

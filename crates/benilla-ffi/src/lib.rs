@@ -10242,9 +10242,11 @@ const UI_DUMP_DEFS_LUA: &str = r#"
 "#;
 
 /// One full dump over the visible frame tree: the caller evals `UI_DUMP_DEFS_LUA` first.
-const UI_DUMP_WALK_LUA: &str = r#"
+/// Marker-indexed like the sliced walk, so the one-shot rebuilds the splice tree too.
+const UI_DUMP_WALK_LUA: &str = r##"
     local out = {}
     local stack = {}
+    local idx = 0
     local f = EnumerateFrames()
     while f do
         if f:GetParent() == nil then table.insert(stack, f) end
@@ -10255,10 +10257,12 @@ const UI_DUMP_WALK_LUA: &str = r#"
         if f:IsVisible() then
             local ok, lines = pcall(dump_one, f)
             if ok and type(lines) == "table" then
+                table.insert(out, "#" .. "\t" .. idx)
                 for i = 1, table.getn(lines) do
                     table.insert(out, lines[i])
                 end
             end
+            idx = idx + 1
             local children = {f:GetChildren()}
             for i = table.getn(children), 1, -1 do
                 table.insert(stack, children[i])
@@ -10266,7 +10270,7 @@ const UI_DUMP_WALK_LUA: &str = r#"
         end
     end
     return table.concat(out, "\n")
-"#;
+"##;
 
 /// Load the stock interface into a fresh in-game VM: the chain's key sets first
 /// (stock `ActionButton_OnLoad` paints its hotkey corner from `GetBindingKey`),
@@ -10549,18 +10553,25 @@ pub extern "C" fn bn_ui_dump(buf: *mut c_char, cap: u32) -> u32 {
     let mut text = {
         let chunk = format!("{UI_DUMP_DEFS_LUA}{UI_DUMP_WALK_LUA}");
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            BN_UI.with(|slot| match slot.borrow().as_ref() {
-                Some(s) => match s.eval::<String>(&chunk) {
-                    Ok(t) => Some(t),
+            BN_UI.with(|slot| {
+                let held = slot.borrow();
+                let Some(s) = held.as_ref() else {
+                    eprintln!("bn_ui_dump: no UI session (call bn_ui_load first)");
+                    return None;
+                };
+                let t = match s.eval::<String>(&chunk) {
+                    Ok(t) => t,
                     Err(e) => {
                         eprintln!("bn_ui_dump: eval failed: {e}");
-                        None
+                        return None;
                     }
-                },
-                None => {
-                    eprintln!("bn_ui_dump: no UI session (call bn_ui_load first)");
-                    None
-                }
+                };
+                // A one-shot is a full dump: it rebuilds the splice tree and consumes the dirty
+                // set exactly as `bn_ui_dump_begin` would, so the two paths stay in step.
+                let (gen, _) = s.dump_dirty_snapshot();
+                UI_DUMP_LAST_GEN.with(|g| g.set(gen));
+                UI_DUMP_WAS_PATCH.with(|p| p.set(false));
+                Some(ui_dump_merge(t, true))
             })
         }));
         match out {
@@ -11037,7 +11048,7 @@ fn ui_dump_apply_caret(text: &mut String) {
 // API parks that tree's stack and the row text between calls, so the host only
 // visits a bounded number of visible frames per tick and parses once at the end.
 
-const UI_DUMP_STEP_LUA: &str = r#"
+const UI_DUMP_STEP_LUA: &str = r##"
     local budget = __BUDGET__
     local out = {}
     local stack = BN_DUMP_STACK
@@ -11059,13 +11070,22 @@ const UI_DUMP_STEP_LUA: &str = r#"
         while table.getn(stack) > 0 and n < budget do
             local g = table.remove(stack)
             if g:IsVisible() then
-                local ok, lines = pcall(BN_DUMP_FRAME, g)
-                if ok and type(lines) == "table" then
-                    for i = 1, table.getn(lines) do
-                        table.insert(out, lines[i])
+                -- Every visible frame takes an index, dirty or not: it is the block's splice
+                -- position in the last full tree. A patch serialises only dirty named frames
+                -- (anonymous ones carry no key, so always); a full dump serialises all.
+                local idx = BN_DUMP_INDEX
+                BN_DUMP_INDEX = idx + 1
+                local nm = g:GetName() or ""
+                if BN_DUMP_MODE == "F" or nm == "" or BN_DUMP_DIRTY[nm] then
+                    local ok, lines = pcall(BN_DUMP_FRAME, g)
+                    if ok and type(lines) == "table" then
+                        table.insert(out, "#" .. "\t" .. idx)
+                        for i = 1, table.getn(lines) do
+                            table.insert(out, lines[i])
+                        end
+                    elseif not dbg then
+                        dbg = tostring(lines)
                     end
-                elseif not dbg then
-                    dbg = tostring(lines)
                 end
                 local children = {g:GetChildren()}
                 for i = table.getn(children), 1, -1 do
@@ -11079,7 +11099,7 @@ const UI_DUMP_STEP_LUA: &str = r#"
     local done = 0
     if BN_DUMP_CURSOR == nil and table.getn(stack) == 0 then done = 1 end
     return table.concat(out, "\n"), done, tostring(dbg or "")
-"#;
+"##;
 
 struct UiDumpScan {
     text: String,
@@ -11089,40 +11109,182 @@ struct UiDumpScan {
     failed: bool,
 
     err: String,
+
+    /// A full dump rebuilds the splice tree; a patch splices over it.
+    full: bool,
+
+    /// The frame-walk generation snapshotted at begin: recorded at finish so a failed scan never
+    /// records it (the next begin is full again).
+    gen: u64,
 }
 
 thread_local! {
     static UI_DUMP_SCAN: RefCell<Option<UiDumpScan>> = const { RefCell::new(None) };
+    /// The last full dump's frame blocks in walk order: a patch rewrites blocks in place by their
+    /// visible-frame index and the host parses the concatenation, so its full-tree pipeline
+    /// (parse, paint merge, geometry, CRC) is unchanged.
+    static UI_DUMP_BLOCKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The walk generation the last *finished full* dump saw; a newer generation forces full.
+    static UI_DUMP_LAST_GEN: Cell<u64> = const { Cell::new(0) };
+    /// Set by `bn_ui_dump_force_full`: the host's periodic safety net against a write path that
+    /// never marked itself.
+    static UI_DUMP_FORCE_FULL: Cell<bool> = const { Cell::new(false) };
+    /// The last finished dump's mode, for the host's BnPerf `patch=` counter.
+    static UI_DUMP_WAS_PATCH: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Start a sliced dump: install the row builders in the VM and park the frame
-/// cursor at the first frame; the step collects the parentless roots itself.
-/// 1 = scan started, 0 = no VM.
+/// Force the next dump to be full (the host's 10s safety net).
+#[no_mangle]
+pub extern "C" fn bn_ui_dump_force_full() {
+    UI_DUMP_FORCE_FULL.with(|f| f.set(true));
+}
+
+/// 1 if the last finished dump was a patch, 0 if it was full.
+#[no_mangle]
+pub extern "C" fn bn_ui_dump_was_patch() -> u32 {
+    u32::from(UI_DUMP_WAS_PATCH.with(|p| p.get()))
+}
+
+/// `dirty` as a Lua set literal: `{ ["Name"]=true, ... }`, escaped for the string delimiter.
+fn dump_dirty_table(dirty: &Option<Vec<String>>) -> String {
+    let Some(names) = dirty else {
+        return "{}".to_string();
+    };
+    let mut out = String::from("{");
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("[\"");
+        for c in name.chars() {
+            match c {
+                '\\' | '"' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                _ => out.push(c),
+            }
+        }
+        out.push_str("\"]=true");
+    }
+    out.push('}');
+    out
+}
+
+/// A dump's text as (lines before the first marker, marker-indexed blocks): a `#\t<idx>` line
+/// opens the block that splices into the last full tree at the visible frame's walk index `idx`.
+/// Every line is kept newline-terminated so concatenating stored blocks never fuses two rows.
+fn split_dump_blocks(text: &str) -> (String, Vec<(usize, String)>) {
+    let mut prefix = String::new();
+    let mut blocks: Vec<(usize, String)> = Vec::new();
+    let mut cur: Option<(usize, String)> = None;
+    for line in text.split_inclusive('\n') {
+        let marker = line
+            .strip_prefix("#\t")
+            .and_then(|s| s.trim_end_matches(['\n', '\r']).parse::<usize>().ok());
+        if let Some(idx) = marker {
+            if let Some(b) = cur.take() {
+                blocks.push(b);
+            }
+            cur = Some((idx, String::new()));
+        } else if let Some(b) = cur.as_mut() {
+            b.1.push_str(line);
+        } else {
+            prefix.push_str(line);
+        }
+    }
+    if let Some(b) = cur.take() {
+        blocks.push(b);
+    }
+    if !prefix.is_empty() && !prefix.ends_with('\n') {
+        prefix.push('\n');
+    }
+    for (_, block) in &mut blocks {
+        if !block.ends_with('\n') {
+            block.push('\n');
+        }
+    }
+    (prefix, blocks)
+}
+
+/// Splice a dump's marker blocks over the last full tree's (`full` clears it first, so the
+/// blocks rebuild it in walk order) and return the merged full TSV the host parses.
+fn ui_dump_merge(text: String, full: bool) -> String {
+    let (prefix, blocks) = split_dump_blocks(&text);
+    UI_DUMP_BLOCKS.with(|b| {
+        let mut tree = b.borrow_mut();
+        if full {
+            tree.clear();
+        }
+        for (idx, block) in blocks {
+            if idx >= tree.len() {
+                tree.resize(idx + 1, String::new());
+            }
+            tree[idx] = block;
+        }
+    });
+    let mut out = prefix;
+    UI_DUMP_BLOCKS.with(|b| {
+        let tree = b.borrow();
+        let mut size = 0;
+        for block in tree.iter() {
+            size += block.len();
+        }
+        out.reserve(size);
+        for block in tree.iter() {
+            out.push_str(block);
+        }
+    });
+    out
+}
+
+/// Start a sliced dump: snapshot the dirty set, decide full vs patch, install the row builders
+/// and the mode in the VM, and park the frame cursor at the first frame; the step collects the
+/// parentless roots itself. 1 = scan started, 0 = no VM.
 #[no_mangle]
 pub extern "C" fn bn_ui_dump_begin() -> u32 {
     let _src = mem_count::in_tag(mem_count::T_UI);
 
-    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        BN_UI.with(|slot| -> bool {
+    let begun = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        BN_UI.with(|slot| -> Option<(bool, bool, u64)> {
             let held = slot.borrow();
 
-            let Some(s) = held.as_ref() else { return false };
+            let s = held.as_ref()?;
+
+            // The write side's snapshot: frames dirtied since the last begin, and the walk
+            // generation. Full when the generation moved (a create/show/hide/reparent changed
+            // the walk), when a write could not name its frame (`None`), or when the host asked.
+            let (gen, dirty) = s.dump_dirty_snapshot();
+            let force = UI_DUMP_FORCE_FULL.with(|f| f.replace(false));
+            let last = UI_DUMP_LAST_GEN.with(|g| g.get());
+            let full = force || dirty.is_none() || last != gen;
+            let mode = if full { "F" } else { "P" };
+            let table = if full {
+                "{}".to_string()
+            } else {
+                dump_dirty_table(&dirty)
+            };
 
             let chunk = format!(
-                "{UI_DUMP_DEFS_LUA}\n    BN_DUMP_STACK = {{}}\n    BN_DUMP_CURSOR = EnumerateFrames()\n    return 1"
+                "{UI_DUMP_DEFS_LUA}\n    BN_DUMP_STACK = {{}}\n    BN_DUMP_CURSOR = EnumerateFrames()\n    BN_DUMP_MODE = \"{mode}\"\n    BN_DUMP_DIRTY = {table}\n    BN_DUMP_INDEX = 0\n    return 1"
             );
 
             match s.eval::<f64>(&chunk) {
-                Ok(v) => v != 0.0,
+                Ok(v) => Some((v != 0.0, full, gen)),
                 Err(e) => {
                     eprintln!("bn_ui_dump_begin: eval failed: {e}");
-                    false
+                    Some((false, full, gen))
                 }
             }
         })
     }));
 
-    let started = matches!(started, Ok(true));
+    let (started, full, gen) = match begun {
+        Ok(Some(v)) => v,
+        _ => (false, false, 0),
+    };
 
     UI_DUMP_SCAN.with(|scan| {
         *scan.borrow_mut() = started.then(|| UiDumpScan {
@@ -11130,6 +11292,8 @@ pub extern "C" fn bn_ui_dump_begin() -> u32 {
             done: false,
             failed: false,
             err: String::new(),
+            full,
+            gen,
         });
     });
 
@@ -11239,10 +11403,20 @@ pub extern "C" fn bn_ui_dump_finish(buf: *mut c_char, cap: u32) -> u32 {
         return 0;
     }
 
-    let mut text = scan.text;
+    let text = scan.text;
 
     if text.is_empty() {
         eprintln!("bn_ui_dump_finish: empty scan, err={}", scan.err);
+    }
+
+    // Splice the patch's blocks over the last full tree (a full dump rebuilds it), so the host
+    // always parses one complete TSV — its parse/paint/geometry/CRC pipeline is unchanged.
+    let mut text = ui_dump_merge(text, scan.full);
+    UI_DUMP_WAS_PATCH.with(|p| p.set(!scan.full));
+    if scan.full {
+        // Only a finished full dump records the generation: a failed scan leaves it behind so
+        // the next begin is full again.
+        UI_DUMP_LAST_GEN.with(|g| g.set(scan.gen));
     }
 
     ui_dump_apply_caret(&mut text);
@@ -14625,4 +14799,124 @@ pub extern "C" fn bn_minimap_tile_path(
         *buf.add(n) = 0;
     }
     n as u32
+}
+
+/// The incremental dump: a patch must be row-for-row what a full dump over the same tree says,
+/// or a write path never marked itself and the host paints a stale row until the 10s safety net.
+#[cfg(test)]
+mod dump_patch_tests {
+    use super::*;
+
+    /// Seat a fresh in-game VM as the dump's session. `BN_UI` (and every dump thread-local) is
+    /// per test thread, so parallel tests each run against their own tree.
+    fn seat() {
+        let script = benilla_ui::script::UiScript::new().expect("fresh VM");
+        BN_UI.with(|slot| *slot.borrow_mut() = Some(script));
+    }
+
+    fn eval(chunk: &str) {
+        let code = format!("{chunk}\nreturn 1");
+        BN_UI.with(|slot| {
+            let held = slot.borrow();
+            let s = held.as_ref().expect("UI session");
+            s.eval::<f64>(&code).expect("eval probe chunk");
+        });
+    }
+
+    /// One complete dump through the sliced API the host drives: begin, step to done, finish.
+    /// Returns the merged TSV the host parses out of `bn_ui_dump_finish`.
+    fn dump() -> String {
+        assert_eq!(bn_ui_dump_begin(), 1, "dump begin");
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut steps = 0;
+        loop {
+            let mut done = 0u32;
+            assert_eq!(bn_ui_dump_step(4096, &mut done), 1, "dump step");
+            steps += 1;
+            assert!(steps < 64, "the walk never finished");
+            if done != 0 {
+                break;
+            }
+        }
+        let n = bn_ui_dump_finish(buf.as_mut_ptr() as *mut c_char, buf.len() as u32);
+        assert!(n > 0, "dump finish wrote no bytes");
+        String::from_utf8(buf[..n as usize].to_vec()).expect("dump is utf8")
+    }
+
+    const PROBE: &str = r#"
+        local root = CreateFrame("Frame", "DumpRoot")
+        root:SetPoint("CENTER", nil, "CENTER", 0, 0)
+        root:SetWidth(300)
+        root:SetHeight(200)
+        local tex = root:CreateTexture("DumpTex", "BACKGROUND")
+        tex:SetAllPoints(root)
+        tex:SetTexture(1, 0, 0, 1)
+        local str = root:CreateFontString("DumpStr", "OVERLAY")
+        str:SetPoint("CENTER", root, "CENTER", 0, 0)
+        str:SetFont("Fonts\\FRIZQT__.TTF", 12)
+        str:SetText("hello")
+        local bar = CreateFrame("StatusBar", "DumpBar")
+        bar:SetPoint("TOPLEFT", nil, "TOPLEFT", 0, -10)
+        bar:SetWidth(200)
+        bar:SetHeight(14)
+        bar:SetMinMaxValues(0, 100)
+        bar:SetValue(35)
+    "#;
+
+    #[test]
+    fn a_patch_dump_carries_every_row_a_full_dump_would() {
+        seat();
+        eval(PROBE);
+
+        // Fresh VM: the dirty set starts as "everything", so the first dump is full.
+        let full0 = dump();
+        assert_eq!(bn_ui_dump_was_patch(), 0, "the first dump is full");
+
+        // Nothing written since: the patch serialises nothing and the merged tree stands whole.
+        let idle = dump();
+        assert_eq!(bn_ui_dump_was_patch(), 1, "an untouched tree dumps as a patch");
+        assert_eq!(idle, full0, "an empty patch changes no row");
+
+        // Every write class a patch must carry: geometry, frame alpha, a texture's fill, text,
+        // text colour, a status value, and a region hiding out of its block.
+        eval(
+            r#"
+            DumpRoot:SetPoint("CENTER", nil, "CENTER", 40, -20)
+            DumpRoot:SetAlpha(0.5)
+            DumpTex:SetTexture(0, 1, 0, 1)
+            DumpStr:SetText("world")
+            DumpStr:SetTextColor(1, 0, 0, 1)
+            DumpBar:SetValue(80)
+            DumpStr:Hide()
+        "#,
+        );
+        let patched = dump();
+        assert_eq!(bn_ui_dump_was_patch(), 1, "a content write dumps as a patch");
+
+        // ...and a forced full dump over the unchanged tree must agree row for row.
+        bn_ui_dump_force_full();
+        let full1 = dump();
+        assert_eq!(bn_ui_dump_was_patch(), 0, "the forced dump is full");
+        assert_eq!(
+            patched, full1,
+            "the patch missed a row a full dump carries — an unmarked write path"
+        );
+
+        // A frame created after the last full dump changes the walk's blocks and order: the next
+        // dump is full without the host asking.
+        eval(
+            r#"
+            local late = CreateFrame("Frame", "DumpLate")
+            late:SetPoint("CENTER", nil, "CENTER", 0, 0)
+            late:SetWidth(10)
+            late:SetHeight(10)
+        "#,
+        );
+        let _ = dump();
+        assert_eq!(
+            bn_ui_dump_was_patch(),
+            0,
+            "a created frame forces a full dump"
+        );
+    }
 }

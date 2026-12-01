@@ -79,7 +79,15 @@ pub(super) fn link_region(
 ) {
     let drew = model.region_draws(rh);
     let old_loading = model.region_owner_loading(rh);
+    let old_owner = model.arena.region(rh).map(|r| r.owner);
     let moved = model.arena.set_region_owner(rh, Some(owner));
+    // The row leaves one frame's block and joins another's (or the layer under it changed).
+    if old_owner != Some(owner) || moved {
+        if let Some(old) = old_owner {
+            model.mark_dump_dirty_frame(old);
+        }
+        model.mark_dump_dirty_frame(owner);
+    }
     if moved {
         // The owner supplies the region's scale to layout; the re-link invalidates nothing, so
         // the region keeps its rect until the resolve reaches it.
@@ -556,7 +564,18 @@ fn install_region_methods(lua: &Lua) -> mlua::Result<()> {
             };
             let drew = model.region_draws(rh);
             let old_loading = model.region_owner_loading(rh);
+            let old_owner = model.arena.region(rh).map(|r| r.owner);
             let moved = model.arena.set_region_owner(rh, new_owner);
+            // The R row rides the owner's block: one loses it, the other gains it (nil detaches
+            // it, and the old owner alone carries the removal).
+            if old_owner != new_owner {
+                if let Some(old) = old_owner {
+                    model.mark_dump_dirty_frame(old);
+                }
+                if let Some(new) = new_owner {
+                    model.mark_dump_dirty_frame(new);
+                }
+            }
             if moved {
                 // The owner supplies the region's scale to layout; the re-link invalidates nothing
                 // (`0x77fd10`), so the region keeps its rect until the resolve reaches it.
@@ -681,8 +700,16 @@ pub(super) fn region_name_of(model: &Model, id: u32) -> Option<String> {
 /// name, replacing the old one, and offers it to the name lookup, where the first holder stays
 /// (`_G`'s `0x701bd0` writes only when the entry is empty, `0x701c8a`).
 pub(crate) fn set_region_name(model: &mut Model, rh: RegionHandle, id: u32, name: &str) {
+    let renamed = model
+        .arena
+        .region(rh)
+        .is_none_or(|r| r.name.as_deref() != Some(name));
     if let Some(region) = model.arena.region_mut(rh) {
         region.name = Some(name.to_string());
+    }
+    if renamed {
+        // The R row's region-name column changed.
+        model.mark_dump_dirty_region(rh);
     }
     model.region_by_name.entry(name.to_string()).or_insert(id);
 }
@@ -725,6 +752,11 @@ pub(crate) fn free_region(model: &mut Model, rh: RegionHandle) {
 pub(crate) fn free_regions(model: &mut Model, dying: &[RegionHandle]) {
     let mut ids = Vec::with_capacity(dying.len());
     for &rh in dying {
+        // The owner's block loses this row; mark before the identity goes (the id path below
+        // cannot answer once `region_to_id` dropped it).
+        if let Some(owner) = model.arena.region(rh).map(|r| r.owner) {
+            model.mark_dump_dirty_frame(owner);
+        }
         if let Some(data) = model.region_data.remove(&rh) {
             model.texels.release(data.tex);
         }

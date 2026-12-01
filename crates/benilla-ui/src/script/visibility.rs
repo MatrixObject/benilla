@@ -17,6 +17,13 @@ use crate::widget::{ButtonState, ChildWalk, FrameHandle, FrameKind};
 /// then dispatch the transition (`0x7757fb`/`0x7758bb`), which gates itself, so `Show()` on a
 /// frame already shown but not visible still runs.
 pub(super) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
+    let before = {
+        let model = lua.app_data_ref::<Model>().expect("model app_data");
+        match model.arena.frame(h) {
+            Some(f) => f.effective_visible,
+            None => return,
+        }
+    };
     match model_mut(lua).arena.frame_mut(h) {
         Some(f) => f.shown = shown,
         None => return,
@@ -25,6 +32,14 @@ pub(super) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
         show(lua, h);
     } else {
         hide(lua, h);
+    }
+    // The dump walks the effectively visible frames: a frame entering or leaving that set changes
+    // the blocks and their order, so the next dump must be full rather than a patch.
+    let mut model = model_mut(lua);
+    let after = model.arena.frame(h).is_some_and(|f| f.effective_visible);
+    if after != before {
+        model.bump_struct_gen();
+        model.mark_dump_dirty_frame(h);
     }
 }
 
