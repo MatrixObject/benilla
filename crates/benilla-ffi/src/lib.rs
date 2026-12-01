@@ -11098,7 +11098,7 @@ const UI_DUMP_STEP_LUA: &str = r##"
     BN_DUMP_STACK = stack
     local done = 0
     if BN_DUMP_CURSOR == nil and table.getn(stack) == 0 then done = 1 end
-    return table.concat(out, "\n"), done, tostring(dbg or "")
+    return table.concat(out, "\n"), done, tostring(dbg or ""), BN_DUMP_INDEX
 "##;
 
 struct UiDumpScan {
@@ -11116,6 +11116,12 @@ struct UiDumpScan {
     /// The frame-walk generation snapshotted at begin: recorded at finish so a failed scan never
     /// records it (the next begin is full again).
     gen: u64,
+
+    /// The visible frames the walk counted. A patch whose count differs from the last full
+    /// dump's walk spliced against a tree that has since changed shape: it is dropped, not
+    /// merged, or every block after the change lands on the wrong frame (rows swap, the HUD
+    /// blinks).
+    index: usize,
 }
 
 thread_local! {
@@ -11131,6 +11137,14 @@ thread_local! {
     static UI_DUMP_FORCE_FULL: Cell<bool> = const { Cell::new(false) };
     /// The last finished dump's mode, for the host's BnPerf `patch=` counter.
     static UI_DUMP_WAS_PATCH: Cell<bool> = const { Cell::new(false) };
+    /// The visible-frame count of the last finished full dump: a patch that walks a different
+    /// number of visible frames is spliced against a stale tree and is dropped.
+    static UI_DUMP_FULL_COUNT: Cell<usize> = const { Cell::new(0) };
+    /// Until this instant, every dump is full. A panel opening (the game menu, the world map)
+    /// shows a subtree in one tick and fades it over the next few; the patch path can only see
+    /// the writes it was told about, so the transition is dumped whole - exactly what the
+    /// pre-incremental build did - and patches resume once it has settled.
+    static UI_DUMP_SETTLE_UNTIL: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 /// Force the next dump to be full (the host's 10s safety net).
@@ -11264,7 +11278,19 @@ pub extern "C" fn bn_ui_dump_begin() -> u32 {
             // one alpha write left the screen frozen half-transparent. The menu dumps whole, as
             // before the incremental dump existed; the world (InGame) keeps the patch path.
             let menu = s.vm_kind() == benilla_ui::script::VmKind::Glue;
-            let full = force || menu || dirty.is_none() || last != gen;
+            // A structural change (a panel showing, its children arriving) keeps dumping full
+            // for a moment: the panel's own fade writes and the show that opened it arrive over
+            // several ticks, and a patch in between splices rows onto a tree that is still
+            // moving. This is the pre-incremental behaviour for that transition only.
+            let moved = last != gen;
+            let now = std::time::Instant::now();
+            if moved {
+                UI_DUMP_SETTLE_UNTIL.with(|c| {
+                    c.set(Some(now + std::time::Duration::from_millis(600)))
+                });
+            }
+            let settle = UI_DUMP_SETTLE_UNTIL.with(|c| c.get().is_some_and(|t| now < t));
+            let full = force || menu || settle || dirty.is_none() || moved;
             let mode = if full { "F" } else { "P" };
             let table = if full {
                 "{}".to_string()
@@ -11299,6 +11325,7 @@ pub extern "C" fn bn_ui_dump_begin() -> u32 {
             err: String::new(),
             full,
             gen,
+            index: 0,
         });
     });
 
@@ -11339,17 +11366,19 @@ pub extern "C" fn bn_ui_dump_step(frames: u32, out_done: *mut u32) -> u32 {
         let chunk = UI_DUMP_STEP_LUA.replace("__BUDGET__", &frames.to_string());
 
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            BN_UI.with(|ui| -> Option<(String, f64, String)> {
+            BN_UI.with(|ui| -> Option<(String, f64, String, f64)> {
                 let held = ui.borrow();
 
                 let s = held.as_ref()?;
 
-                s.eval::<(String, f64, String)>(&chunk).ok()
+                s.eval::<(String, f64, String, f64)>(&chunk).ok()
             })
         }));
 
         match out {
-            Ok(Some((text, d, err))) => {
+            Ok(Some((text, d, err, index))) => {
+                scan.index = index as usize;
+
                 if !err.is_empty() && scan.err.is_empty() {
                     scan.err = err;
                 }
@@ -11416,13 +11445,27 @@ pub extern "C" fn bn_ui_dump_finish(buf: *mut c_char, cap: u32) -> u32 {
 
     // Splice the patch's blocks over the last full tree (a full dump rebuilds it), so the host
     // always parses one complete TSV — its parse/paint/geometry/CRC pipeline is unchanged.
-    let mut text = ui_dump_merge(text, scan.full);
+    // A patch that walked a different number of visible frames than the tree it splices into
+    // would land every block after the change on the wrong frame (the HUD blinks); such a patch
+    // is dropped and the last good tree is handed back, with the next begin forced full.
+    let aligned = scan.full || scan.index == UI_DUMP_FULL_COUNT.with(|c| c.get());
+    let mut text = if aligned {
+        let merged = ui_dump_merge(text, scan.full);
+        if scan.full {
+            UI_DUMP_FULL_COUNT.with(|c| c.set(scan.index));
+            // Only a finished full dump records the generation: a failed scan leaves it behind
+            // so the next begin is full again.
+            UI_DUMP_LAST_GEN.with(|g| g.set(scan.gen));
+        }
+        merged
+    } else {
+        UI_DUMP_FORCE_FULL.with(|f| f.set(true));
+        UI_DUMP_SETTLE_UNTIL.with(|c| {
+            c.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(600)))
+        });
+        ui_dump_merge(String::new(), false)
+    };
     UI_DUMP_WAS_PATCH.with(|p| p.set(!scan.full));
-    if scan.full {
-        // Only a finished full dump records the generation: a failed scan leaves it behind so
-        // the next begin is full again.
-        UI_DUMP_LAST_GEN.with(|g| g.set(scan.gen));
-    }
 
     ui_dump_apply_caret(&mut text);
 
