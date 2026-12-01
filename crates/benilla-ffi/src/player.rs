@@ -3105,7 +3105,11 @@ impl Player {
     fn floors_folding(&self, x: f32, y: f32) -> bool {
         let k = Self::tile_of(x, y);
         match self.tiles.get(&k) {
-            Some(t) => !mover_fold_ready(t, MOVER_KIND_DOODAD),
+            // 这个 tile 的 WMO 面还没折完（`wmo_inst < wmos.len()`）时，墙脚/街面
+            // 还不在 `wmo_cells` 里：此时落座会坐到建筑下面的 ADT（暴风城 75.1 对
+            // 街面 93.8），只能等到折完。以前这里只等 doodad 外壳，`bn_player_reset`
+            // 的循环因此一跳就退，座位直接取到地形。
+            Some(t) => t.wmo_inst < t.wmos.len() || !mover_fold_ready(t, MOVER_KIND_DOODAD),
             None => !self.missing.contains(&k),
         }
     }
@@ -5767,6 +5771,23 @@ pub extern "C" fn bn_player_reset(
         p.pos[2] = z;
         p.grounded = true;
         p.last_ground = p.pos;
+    }
+    // Warm the window's collision meshes while the loading screen still covers
+    // the seat. The fold above only waits for this tile's own set, so the
+    // neighbouring placements' models were first parsed on the step into them -
+    // Stormwind's 441,768-face WMO froze one tick ~0.5 s, then the body jumped
+    // the accumulated distance. Unbudgeted on purpose: this runs behind the
+    // load, before the body is released, and `wmo_blocks_owed` still gates it.
+    {
+        let mut rounds = 0;
+        while rounds < 4096 {
+            let before = w.wmo_collision.len();
+            p.prefetch_wmo_models(&mut w.chain, &mut w.wmo_collision);
+            rounds += 1;
+            if w.wmo_collision.len() == before {
+                break;
+            }
+        }
     }
     w.player = Some(p);
     1

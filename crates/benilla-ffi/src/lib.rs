@@ -10482,10 +10482,11 @@ pub extern "C" fn bn_ui_world_enter() -> u32 {
     out.unwrap_or(0)
 }
 
-/// The focused EditBox's text-region rect `(left, top, height)` from a dump's
-/// own rows: the OVERLAY FontString under `frame` (the ctor's anonymous text
-/// region; the static label sits on BACKGROUND). Script-space px, y up.
-fn editbox_text_rect_from_dump(text: &str, frame: &str) -> Option<(f32, f32, f32)> {
+/// The focused EditBox's text-region rect `(left, top, height)` and the font
+/// size its row carries, from a dump's own rows: the OVERLAY FontString under
+/// `frame` (the ctor's anonymous text region; the static label sits on
+/// BACKGROUND). Script-space px, y up.
+fn editbox_text_rect_from_dump(text: &str, frame: &str) -> Option<(f32, f32, f32, f32)> {
     let want = format!("F\t{}\t", frame);
     let mut in_block = false;
     for line in text.lines() {
@@ -10501,7 +10502,8 @@ fn editbox_text_rect_from_dump(text: &str, frame: &str) -> Option<(f32, f32, f32
             let left = c[4].parse().ok()?;
             let top = c[5].parse().ok()?;
             let height = c[7].parse().ok()?;
-            return Some((left, top, height));
+            let font_h = c.get(15).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            return Some((left, top, height, font_h));
         }
     }
     None
@@ -11000,17 +11002,28 @@ fn ui_dump_apply_caret(text: &mut String) {
         })
     }));
     if let Ok(Some((frame, caret_x, cell_h))) = caret {
-        if let Some((left, top, height)) = editbox_text_rect_from_dump(text.as_str(), &frame) {
-            // Middle-justified single line: the cell centres in the region.
+        if let Some((left, top, height, font_h)) =
+            editbox_text_rect_from_dump(text.as_str(), &frame)
+        {
+            // Middle-justified single line: the cell centres in the region. An
+            // empty box has no advance table, so `cell_h` is still its 0.0
+            // default and the caret would collapse to the row's 1 px floor; the
+            // reference's caret is a full text line tall, so fall back to the
+            // region's own font size.
+            let caret_h = if cell_h > 1.0 {
+                cell_h
+            } else {
+                font_h.min(height).max(1.0)
+            };
             const FULL_UV: &str = "0.0000\t0.0000\t1.0000\t0.0000\t1.0000\t1.0000\t0.0000\t1.0000";
-            let caret_top = top - (height - cell_h).max(0.0) * 0.5;
+            let caret_top = top - (height - caret_h).max(0.0) * 0.5;
             let row = format!(
                 "R\t{}\tbn_caret\tTexture\t{:.1}\t{:.1}\t1.5\t{:.1}\tSolid Texture\t\
                  1.00\t1.00\t1.00\t1.00\t1.00\t\t0.0\t\tLEFT\tMIDDLE\t{}\tOVERLAY",
                 frame,
                 left + caret_x,
                 caret_top,
-                cell_h.max(1.0),
+                caret_h.max(1.0),
                 FULL_UV
             );
             *text = insert_after_frame_block(text, &frame, &row);

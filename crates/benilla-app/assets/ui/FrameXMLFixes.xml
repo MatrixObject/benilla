@@ -1,16 +1,8 @@
 <Ui>
-    <!-- Deviation: 1.12's Space is a one-shot swim breach. Keep its Jump edge for land and
-         add the held ascent half while the key is down; a custom Space binding is left alone. -->
-    <Binding name="JUMPASCEND" runOnUp="true" hidden="true">
-        if keystate == "down" then JumpOrAscendStart() else AscendStop() end
-    </Binding>
     <!--
         benilla's fixes to the stock FrameXML Lua, loaded after every stock file.
     -->
     <Script><![CDATA[
-        if GetBindingAction("SPACE") == "JUMP" then
-            SetBinding("SPACE", "JUMPASCEND")
-        end
         -- Deviation: the stock FCF_ChatTabFadeFinished (FloatingChatFrame.lua:989-992) nils
         -- oldAlpha even under a live hover, so leaving and re-entering within
         -- CHAT_FRAME_FADE_TIME (a flick to the scroll buttons, outside the hover box, does it)

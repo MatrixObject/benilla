@@ -550,6 +550,45 @@ pub extern "C" fn bn_exterior_group_ok(
     0
 }
 
+/// [`bn_exterior_group_ok`] for one placement's whole group list in one call: the
+/// host culls a city's WMO per group per frame, and a year of per-call state locks,
+/// coordinate conversions and C-ABI crossings was most of the `cull` lane. `out`
+/// receives one byte per entry of `groups` (1 = draw). Returns 1 when written.
+#[no_mangle]
+pub extern "C" fn bn_exterior_groups_ok(
+    uid: u32,
+    groups: *const u32,
+    n: u32,
+    eye: *const f32,
+    fwd: *const f32,
+    farclip: f32,
+    out: *mut u8,
+) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_WMO);
+    if eye.is_null() || fwd.is_null() || out.is_null() || (groups.is_null() && n != 0) {
+        return 0;
+    }
+    // SAFETY: caller passes two live float triples and `n` group ids into a byte array of n.
+    let (e, f) = unsafe {
+        (
+            core::ptr::read_unaligned(eye as *const [f32; 3]),
+            core::ptr::read_unaligned(fwd as *const [f32; 3]),
+        )
+    };
+    let e = wow_to_bevy(e);
+    let f = wow_to_bevy(f);
+    let Ok(s) = state().lock() else {
+        return 0;
+    };
+    for i in 0..n as usize {
+        // SAFETY: `groups`/`out` hold at least `n` entries (caller contract).
+        let g = unsafe { *groups.add(i) };
+        let v = group_ok(&s, uid, g as usize, e, f, farclip);
+        unsafe { *out.add(i) = v as u8 };
+    }
+    1
+}
+
 /// Recompute this frame's portal floods and the exterior window gate for the camera. `terrain_z`
 /// is the terrain height under the eye in WoW yards (NaN where there is none), the seed's race leg.
 #[no_mangle]

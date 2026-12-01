@@ -1057,6 +1057,7 @@ fn unit_state(
     name: Option<String>,
     cats: Option<&Catalogs>,
     player: &ObjectFields,
+    self_guid: u64,
 ) -> UnitState {
     let is_player = kind == 4;
     let power_type = fields.unit_power_type();
@@ -1070,25 +1071,35 @@ fn unit_state(
     let player_template = cats
         .and_then(|c| c.factions.as_ref())
         .and_then(|f| player.unit_faction_template().and_then(|t| f.template(t)));
-    let (reaction, can_attack, can_assist) = match (template, player_template) {
-        (Some(t), Some(p)) if guid != 0 && !std::ptr::eq(t, p) => {
-            // The plate colour asks the unit's reaction toward us (`0x7cbaa0`); the attack and
-            // assist tests ask ours toward it, which is the direction `0x606980`'s mixed arm
-            // (`0x606b7f`, `setl` on `< 4`) and `0x6066f0` (`>= 4`) read.
-            let toward = t.reaction_toward(p);
-            let toward_us = p.reaction_toward(t);
-            let r = match toward {
-                Reaction::Hostile => 2,
-                Reaction::Neutral => 4,
-                Reaction::Friendly => 5,
-            };
-            (
-                r,
-                toward_us != Reaction::Friendly,
-                toward_us == Reaction::Friendly,
-            )
+    let (reaction, can_attack, can_assist) = if guid == self_guid {
+        // A unit's row toward itself is friendly before the comparator (`0x606200`), which
+        // `UnitReaction("player", "player")` and the unit popup's own cooperation gates read.
+        (5, false, true)
+    } else {
+        match (template, player_template) {
+            // Two rows that ARE the same record are one faction — every same-race player shares
+            // the player's row — and the comparator's masks answer friendly. The old pointer
+            // guard read that as "no data" and left them at reaction 0, which emptied
+            // `UnitCanCooperate`: the unit popup had no rows and `ToggleDropDownMenu` hid it.
+            (Some(t), Some(p)) => {
+                // The plate colour asks the unit's reaction toward us (`0x7cbaa0`); the attack and
+                // assist tests ask ours toward it, which is the direction `0x606980`'s mixed arm
+                // (`0x606b7f`, `setl` on `< 4`) and `0x6066f0` (`>= 4`) read.
+                let toward = t.reaction_toward(p);
+                let toward_us = p.reaction_toward(t);
+                let r = match toward {
+                    Reaction::Hostile => 2,
+                    Reaction::Neutral => 4,
+                    Reaction::Friendly => 5,
+                };
+                (
+                    r,
+                    toward_us != Reaction::Friendly,
+                    toward_us == Reaction::Friendly,
+                )
+            }
+            _ => (0, false, false),
         }
-        _ => (0, false, false),
     };
     let race_names = race.and_then(|r| {
         cats.and_then(|c| c.races.as_ref())
@@ -1555,6 +1566,7 @@ impl Feed {
                 name_of(guid),
                 cats,
                 own.unwrap_or(&fields),
+                self_guid,
             ))
         };
 
