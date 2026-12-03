@@ -53,3 +53,9 @@ __pycache__/
 /crates/benilla-ffi/examples/limp_probe.rs
 /crates/benilla-ffi/examples/mcsh_alpha_probe.rs
 /crates/benilla-ffi/examples/winprobe.rs
+
+# --- local build / debug state (never commit; agnesCode added) ---
+*.log
+/tmp_stockui/
+.tmp_stockui/
+build-*.bat
