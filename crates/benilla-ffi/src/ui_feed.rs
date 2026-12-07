@@ -21,7 +21,8 @@ use benilla_formats::{
     QuestHeaderNames, QuestTagNames, Reaction, SkillLineCatalog, SpellCatalog,
 };
 use benilla_protocol::messages::{
-    ObjectFields, TradeItem, BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST,
+    roll_vote, LootAllPassed, LootRoll, LootRollWon, LootStartRoll, ObjectFields, TradeItem,
+    BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST,
 };
 
 use crate::net::find_equip_slot;
@@ -29,8 +30,9 @@ use benilla_ui::messages::{by_key, MsgKind};
 use benilla_ui::script::{
     ActionSlot, ActionState, AuraState, BankBagSlots, BankState, BindingInput, ChatSend,
     ContainerSlot, ContainerState, ContainerUse, DeathAction, DeathUiState, DuelRequest,
-    EnchantView, FiredInput, HeldInput, InspectView, InvSlotView, InventorySlots, LootRow,
-    LootState, MerchantItem, MerchantState, NearestMode, PartyMemberInfo, PartyRequest, PartyState,
+    EnchantView, FiredInput, HeldInput, InspectView, InvSlotView, InventorySlots, LootRollEntry,
+    LootRollsState, LootRow, LootState, MerchantItem, MerchantState, NearestMode, PartyMemberInfo,
+    PartyRequest, PartyState,
     PlayerRecord, QuestAction, QuestPanel, QuestState, ScriptCall, ScriptValue, SelectionRequest,
     SessionRequest, ShapeshiftFormView, SpellBookState, SpellSlotView, SpellTabView, TradeSideState,
     TradeSlotItem, TradeState, UiScript, UnitBase, UnitCombatStats, UnitGuids, UnitReach,
@@ -288,6 +290,270 @@ fn loot_picks(window: &LootWindow, wire: &net::BnNetLoot) -> Vec<Option<LootPick
     picks
 }
 
+/// Where one group loot roll stands between its packet and its `GroupLootFrame`
+/// (`benilla-app/src/ui_loot_roll.rs`): it waits for its item template, then takes one of the
+/// stock four frames or queues behind them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RollPhase {
+    Waiting,
+    Deferred,
+    Starting,
+    Open,
+}
+
+/// One open group loot roll.
+struct ActiveRoll {
+    /// The client-internal `rollID` Lua addresses the frame by; the wire uses the pair below.
+    roll_id: u32,
+    looted_target: u64,
+    item_slot: u32,
+    item_id: u32,
+    random_property_id: u32,
+    /// The wire's countdown, kept whole: `START_LOOT_ROLL`'s second argument and the bar's maximum.
+    countdown_ms: u32,
+    /// Milliseconds left, saturating at 0; the server resolves the roll, not the tick.
+    remaining_ms: u32,
+    /// How long the roll has waited for its item template.
+    held_ms: u32,
+    phase: RollPhase,
+}
+
+/// Which chat announcement a queued line renders.
+#[derive(Clone, Copy)]
+enum RollLine {
+    Announce(LootRoll),
+    Won(LootRollWon),
+    AllPassed(LootAllPassed),
+}
+
+/// One queued chat announcement, awaiting the item template and any player name it needs.
+struct PendingRollLine {
+    line: RollLine,
+    tries: u16,
+}
+
+/// Every group loot roll open on our screen plus the lines they owe (`ui_loot_roll.rs`).
+#[derive(Default)]
+struct RollFeed {
+    active: Vec<ActiveRoll>,
+    /// Never reused within a session, so a late packet cannot hit a fresh roll.
+    next_id: u32,
+    pending: Vec<PendingRollLine>,
+    /// Closed rolls, one `CANCEL_LOOT_ROLL` each.
+    cancelled: Vec<u32>,
+    /// `Feed::now` at the previous tick, for the bars and the template hold.
+    last_tick: f64,
+    /// The open-rolls snapshot last pushed.
+    last: Option<LootRollsState>,
+}
+
+impl RollFeed {
+    /// `SMSG_LOOT_START_ROLL`: a duplicate `(looted_target, item_slot)` is ignored, as vmangos
+    /// re-sends every active roll on reconnect.
+    fn start(&mut self, p: LootStartRoll) {
+        if self
+            .active
+            .iter()
+            .any(|r| r.looted_target == p.looted_target && r.item_slot == p.item_slot)
+        {
+            return;
+        }
+        self.next_id += 1;
+        self.active.push(ActiveRoll {
+            roll_id: self.next_id,
+            looted_target: p.looted_target,
+            item_slot: p.item_slot,
+            item_id: p.item_id,
+            random_property_id: p.random_property_id,
+            countdown_ms: p.countdown_ms,
+            remaining_ms: p.countdown_ms,
+            held_ms: 0,
+            phase: RollPhase::Waiting,
+        });
+    }
+
+    /// Rolls counted open: announced, or about to be, and not closed.
+    fn open_count(&self) -> usize {
+        self.active
+            .iter()
+            .filter(|r| matches!(r.phase, RollPhase::Starting | RollPhase::Open))
+            .count()
+    }
+
+    /// The stock `GroupLootFrame_OpenNewFrame` holds four frames; a fifth waits for a close.
+    fn reach_ready(&mut self, mut ready: impl FnMut(&ActiveRoll) -> bool) {
+        for i in 0..self.active.len() {
+            if self.active[i].phase != RollPhase::Waiting || !ready(&self.active[i]) {
+                continue;
+            }
+            self.active[i].phase = if self.open_count() < 4 {
+                RollPhase::Starting
+            } else {
+                RollPhase::Deferred
+            };
+        }
+    }
+
+    /// Open the oldest deferred roll while a frame is free; run after every close.
+    fn promote(&mut self) {
+        for i in 0..self.active.len() {
+            if self.open_count() >= 4 {
+                return;
+            }
+            if self.active[i].phase == RollPhase::Deferred {
+                self.active[i].phase = RollPhase::Starting;
+            }
+        }
+    }
+
+    /// `SMSG_LOOT_ROLL_WON` / `SMSG_LOOT_ALL_PASSED`: queue the line and close the frame.
+    fn close(&mut self, looted_target: u64, item_slot: u32) {
+        if let Some(i) = self
+            .active
+            .iter()
+            .position(|r| r.looted_target == looted_target && r.item_slot == item_slot)
+        {
+            let r = self.active.remove(i);
+            self.cancelled.push(r.roll_id);
+            self.promote();
+        }
+    }
+
+    /// Our own vote: drop the roll and return its wire identity; `None` for a stale click. The
+    /// vote's `CANCEL_LOOT_ROLL` already fired inside the VM verb.
+    fn vote(&mut self, roll_id: u32) -> Option<(u64, u32)> {
+        let i = self.active.iter().position(|r| r.roll_id == roll_id)?;
+        let r = self.active.remove(i);
+        self.promote();
+        Some((r.looted_target, r.item_slot))
+    }
+
+    fn tick(&mut self, delta_ms: u32) {
+        for r in &mut self.active {
+            r.remaining_ms = r.remaining_ms.saturating_sub(delta_ms);
+            if r.phase == RollPhase::Waiting {
+                r.held_ms = r.held_ms.saturating_add(delta_ms);
+            }
+        }
+    }
+}
+
+/// The open rolls as the VM's `GroupLootFrame` reads them; the template fields stay empty while
+/// the item query is out.
+fn roll_snapshot(active: &[ActiveRoll], cats: Option<&Catalogs>) -> LootRollsState {
+    let rolls = active
+        .iter()
+        .map(|r| {
+            let known = net::ui_item_template(r.item_id).is_some();
+            let info = net::ui_item_info(r.item_id);
+            let base = known.then(|| cstr(&info.name)).filter(|n| !n.is_empty());
+            let roll = r.random_property_id as i32;
+            let name = base.map(|n| {
+                cats.and_then(|c| c.random_properties.as_ref())
+                    .map_or_else(|| n.clone(), |p| p.suffixed_name(&n, roll))
+            });
+            let texture = known
+                .then(|| {
+                    cats.and_then(|c| c.items.as_ref())
+                        .and_then(|t| t.get(info.display_id))
+                })
+                .flatten()
+                .and_then(|d| norm_icon(d.icon.clone()));
+            let link = name.as_ref().map(|n| {
+                format!(
+                    "|c{}|Hitem:{}:0:{}:0|h[{}]|h|r",
+                    quality_color(info.quality),
+                    r.item_id,
+                    r.random_property_id,
+                    n
+                )
+            });
+            LootRollEntry {
+                roll_id: r.roll_id,
+                name,
+                texture,
+                quality: known.then_some(info.quality),
+                // The ffi's item row carries no bonding bit; unresolved like a template in flight.
+                bind_on_pickup: false,
+                time_left_ms: r.remaining_ms,
+                item_id: r.item_id,
+                link,
+                random_property_id: r.random_property_id,
+            }
+        })
+        .collect();
+    LootRollsState { rolls }
+}
+
+/// One queued announcement's text, or `None` while its template or a player name is in flight.
+/// The enUS shapes of `GlobalStrings.lua:2614-2633`; the vote/dice split is
+/// [`LootRoll::is_dice`], and `showLootSpam` is taken as its default 1.
+fn roll_chat_text(
+    line: &RollLine,
+    cats: Option<&Catalogs>,
+    self_guid: u64,
+) -> Option<String> {
+    let (item_id, roll, who) = match line {
+        RollLine::Announce(p) => (p.item_id, p.random_property_id, Some(p.roller)),
+        RollLine::Won(p) => (p.item_id, p.random_property_id, Some(p.winner)),
+        RollLine::AllPassed(p) => (p.item_id, p.random_property_id, None),
+    };
+    if net::ui_item_template(item_id).is_none() {
+        net::ask_item_template(item_id);
+        return None;
+    }
+    let info = net::ui_item_info(item_id);
+    let base = cstr(&info.name);
+    if base.is_empty() {
+        return None;
+    }
+    let roll_i = roll as i32;
+    let name = cats
+        .and_then(|c| c.random_properties.as_ref())
+        .map_or_else(|| base.clone(), |p| p.suffixed_name(&base, roll_i));
+    let link = format!(
+        "|c{}|Hitem:{item_id}:0:{roll}:0|h[{name}]|h|r",
+        quality_color(info.quality)
+    );
+    let is_self = who == Some(self_guid) && who != Some(0);
+    let actor = |guid: u64| -> Option<String> {
+        match net::ui_name(guid) {
+            Some(n) => Some(n),
+            None => {
+                let _ = net::send_cmd(Cmd::NameQuery { guid });
+                None
+            }
+        }
+    };
+    match line {
+        RollLine::Announce(p) if p.is_dice() => {
+            // A dice line has no self form: our own roll names us third-person.
+            let n = p.roll_number;
+            let w = actor(p.roller)?;
+            Some(match p.roll_type {
+                roll_vote::NEED => format!("Need Roll - {n} for {link} by {w}"),
+                _ => format!("Greed Roll - {n} for {link} by {w}"),
+            })
+        }
+        RollLine::Announce(p) => Some(match (is_self, p.vote()) {
+            (true, Some(roll_vote::NEED)) => format!("You have selected Need for: {link}"),
+            (true, Some(roll_vote::GREED)) => format!("You have selected Greed for: {link}"),
+            (true, _) => format!("You passed on: {link}"),
+            (false, Some(roll_vote::NEED)) => {
+                format!("{} has selected Need for: {link}", actor(p.roller)?)
+            }
+            (false, Some(roll_vote::GREED)) => {
+                format!("{} has selected Greed for: {link}", actor(p.roller)?)
+            }
+            (false, _) => format!("{} passed on: {link}", actor(p.roller)?),
+        }),
+        RollLine::Won(p) if is_self => Some(format!("You won: {link}")),
+        RollLine::Won(p) => Some(format!("{} won: {link}", actor(p.winner)?)),
+        // `LOOT_ROLL_ALL_PASSED` names nobody.
+        RollLine::AllPassed(_) => Some(format!("Everyone passed on: {link}")),
+    }
+}
+
 /// The scalar fields whose move fires a unit event, diffed against the previous push.
 #[derive(Clone, Default, PartialEq)]
 struct Watch {
@@ -463,6 +729,8 @@ struct Feed {
     duel_oob: bool,
     /// Whether a duel is held, so `DUEL_FINISHED` fires on the arbiter's clear.
     duel_held: bool,
+    /// The group loot rolls the stock `GroupLootFrame` shows.
+    rolls: RollFeed,
 }
 
 /// Which binding-held movement axes are down; the world frame's `MoveForwardStart`/`Stop` pair
@@ -573,6 +841,7 @@ impl Feed {
             trade_lines: Vec::new(),
             duel_oob: false,
             duel_held: false,
+            rolls: RollFeed::default(),
         }
     }
 }
@@ -1930,6 +2199,104 @@ impl Feed {
         }
     }
 
+    /// Feed the group loot rolls (`benilla-app/src/ui_loot_roll.rs`): tick the bars, queue the
+    /// chat lines, push the open-rolls snapshot, then fire `CANCEL_LOOT_ROLL` for every closed
+    /// roll before `START_LOOT_ROLL` for the ones that took a freed frame. Our own votes drain
+    /// into `CMSG_LOOT_ROLL`.
+    fn push_loot_rolls(&mut self, script: &mut UiScript, cats: Option<&Catalogs>) {
+        let delta_ms = ((self.now - self.rolls.last_tick).max(0.0) * 1000.0) as u32;
+        self.rolls.last_tick = self.now;
+
+        for packet in net::take_loot_roll_packets() {
+            match packet {
+                net::LootRollPacket::Start(p) => self.rolls.start(p),
+                net::LootRollPacket::Roll(p) => self.rolls.pending.push(PendingRollLine {
+                    line: RollLine::Announce(p),
+                    tries: 0,
+                }),
+                net::LootRollPacket::Won(p) => {
+                    self.rolls.pending.push(PendingRollLine {
+                        line: RollLine::Won(p),
+                        tries: 0,
+                    });
+                    self.rolls.close(p.looted_target, p.item_slot);
+                }
+                net::LootRollPacket::AllPassed(p) => {
+                    self.rolls.pending.push(PendingRollLine {
+                        line: RollLine::AllPassed(p),
+                        tries: 0,
+                    });
+                    self.rolls.close(p.looted_target, p.item_slot);
+                }
+            }
+        }
+        self.rolls.tick(delta_ms);
+
+        // The chat lines wait on the item template and any player name.
+        let self_guid = net::ui_self_guid();
+        let mut still = Vec::new();
+        for mut line in std::mem::take(&mut self.rolls.pending) {
+            match roll_chat_text(&line.line, cats, self_guid) {
+                Some(text) => fire(script, "CHAT_MSG_LOOT", vec![ScriptValue::Str(text)]),
+                None => {
+                    line.tries += 1;
+                    if line.tries < 60 {
+                        still.push(line);
+                    }
+                }
+            }
+        }
+        self.rolls.pending = still;
+
+        // A roll reaches the stock four-frame queue once its template is in. An entry the server
+        // does not know, or a two-second hold, opens it anyway so it can still be voted on.
+        self.rolls.reach_ready(|r| {
+            if net::ui_item_template(r.item_id).is_some() || net::ui_item_unknown(r.item_id) {
+                return true;
+            }
+            net::ask_item_template(r.item_id);
+            r.held_ms >= 2_000
+        });
+
+        let fresh = roll_snapshot(&self.rolls.active, cats);
+        if self.rolls.last.as_ref() != Some(&fresh) {
+            script.set_loot_rolls(fresh.clone());
+            self.rolls.last = Some(fresh);
+        }
+        // Closes first: the promoted roll's frame needs the freed slot.
+        for roll_id in std::mem::take(&mut self.rolls.cancelled) {
+            fire(
+                script,
+                "CANCEL_LOOT_ROLL",
+                vec![ScriptValue::Int(i64::from(roll_id))],
+            );
+        }
+        for r in &mut self.rolls.active {
+            if r.phase != RollPhase::Starting {
+                continue;
+            }
+            r.phase = RollPhase::Open;
+            fire(
+                script,
+                "START_LOOT_ROLL",
+                vec![
+                    ScriptValue::Int(i64::from(r.roll_id)),
+                    ScriptValue::Int(i64::from(r.countdown_ms)),
+                ],
+            );
+        }
+        // The VM signalled each vote's own `CANCEL_LOOT_ROLL` inside the verb.
+        for (roll_id, roll_type) in script.take_loot_roll_votes() {
+            if let Some((looted_target, item_slot)) = self.rolls.vote(roll_id) {
+                let _ = net::send_cmd(Cmd::LootRoll {
+                    looted_target,
+                    item_slot,
+                    roll_type,
+                });
+            }
+        }
+    }
+
     fn push_slow(
         &mut self,
         script: &mut UiScript,
@@ -2109,6 +2476,7 @@ impl Feed {
         self.push_trade(script, cats);
         self.push_duel(script);
         self.push_mirror_timers(script, cats);
+        self.push_loot_rolls(script, cats);
 
         // The client signals `PLAYER_TARGET_CHANGED` from `SetSelection` (`0x4b7b02`); here the
         // server's mirrored descriptor is the only news of a selection, and this pass is where it

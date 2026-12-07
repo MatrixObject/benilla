@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use benilla_protocol::messages::opcode as MOVE_OP;
 use benilla_protocol::messages::{
     AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, JumpInfo, LevelUpInfo,
-    MirrorTimerStart, MonsterMoveFacing, Object, ObjectFields, ObjectType, ServerPacket, TradeItem, TradeStatus,
+    LootAllPassed, LootRoll, LootRollWon, LootStartRoll, MirrorTimerStart, MonsterMoveFacing, Object,
+    ObjectFields, ObjectType, ServerPacket, TradeItem, TradeStatus,
     TradeStatusExtended, WhoRequest, BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS,
     CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST, TRADE_SLOT_COUNT,
 };
@@ -1603,6 +1604,12 @@ pub(crate) enum Cmd {
     LootMoney,
     /// `CMSG_LOOT_RELEASE`: close the open loot window.
     LootRelease(u64),
+    /// `CMSG_LOOT_ROLL`: one `RollOnLoot` vote, addressed by the wire's `(looted_target, slot)`.
+    LootRoll {
+        looted_target: u64,
+        item_slot: u32,
+        roll_type: u8,
+    },
     /// `CMSG_REPOP_REQUEST`: release the spirit after death.
     Repop,
     /// `CMSG_RECLAIM_CORPSE`: come back at the corpse (the corpse guid is ignored).
@@ -2124,6 +2131,8 @@ struct Shared {
     duel: Mutex<BnNetDuel>,
     /// The mirror-timer edges (`SMSG_START/PAUSE/STOP_MIRROR_TIMER`) awaiting the UI feed.
     mirror: Mutex<VecDeque<MirrorEdge>>,
+    /// The group loot roll packets (`SMSG_LOOT_START_ROLL`..`ALL_PASSED`) awaiting the UI feed.
+    loot_rolls: Mutex<VecDeque<LootRollPacket>>,
     /// The open vendor/shop window (`SMSG_LIST_INVENTORY`.. closed).
     vendor: Mutex<BnNetVendor>,
     /// `SMSG_SHOW_BANK`'s banker, cleared when the stock bank frame closes.
@@ -2433,6 +2442,7 @@ fn shared() -> &'static Shared {
         trade: Mutex::new(BnNetTrade::default()),
         duel: Mutex::new(BnNetDuel::default()),
         mirror: Mutex::new(VecDeque::new()),
+        loot_rolls: Mutex::new(VecDeque::new()),
         vendor: Mutex::new(BnNetVendor::default()),
         banker: Mutex::new(None),
         bank_errors: Mutex::new(VecDeque::new()),
@@ -3616,6 +3626,36 @@ pub(crate) fn ui_party() -> BnNetParty {
     *shared().party.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ---- the group loot rolls ----
+
+/// One `SMSG_LOOT_*` roll packet, drained by the UI feed which owns the open-roll state and the
+/// stock `GroupLootFrame` events (`benilla-app/src/ui_loot_roll.rs`).
+#[derive(Clone, Copy)]
+pub(crate) enum LootRollPacket {
+    Start(LootStartRoll),
+    Roll(LootRoll),
+    Won(LootRollWon),
+    AllPassed(LootAllPassed),
+}
+
+/// The roll packets since the last drain.
+pub(crate) fn take_loot_roll_packets() -> Vec<LootRollPacket> {
+    shared()
+        .loot_rolls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect()
+}
+
+/// A session teardown drops the queued rolls silently, as the UI goes down with it.
+fn clear_loot_rolls(sh: &Shared) {
+    sh.loot_rolls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 // ---- the mirror timers ----
 
 /// One `SMSG_*_MIRROR_TIMER` edge, drained by the UI feed which fires the VM's three events
@@ -4473,6 +4513,7 @@ fn worker(
                 clear_bank(sh);
                 clear_trade(sh);
                 clear_duel(sh);
+                clear_loot_rolls(sh);
                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 sh.go_templates
                     .lock()
@@ -4517,12 +4558,14 @@ fn worker(
                                 clear_bank(sh);
                                 clear_trade(sh);
                                 clear_duel(sh);
+                                clear_loot_rolls(sh);
                                 return;
                             }
                             WorldExit::LoginRefused(result) => {
                                 clear_bank(sh);
                                 clear_trade(sh);
                                 clear_duel(sh);
+                                clear_loot_rolls(sh);
                                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -4559,6 +4602,7 @@ fn worker(
                                 clear_bank(sh);
                                 clear_trade(sh);
                                 clear_duel(sh);
+                                clear_loot_rolls(sh);
                                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 // The parked character's pose belongs to its session:
@@ -4911,6 +4955,18 @@ fn run_world(
                 }
                 Ok(Cmd::LootRelease(guid)) => {
                     let _ = session.loot_release(guid);
+                }
+                Ok(Cmd::LootRoll {
+                    looted_target,
+                    item_slot,
+                    roll_type,
+                }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_LOOT_ROLL,
+                        &benilla_protocol::messages::loot_roll(looted_target, item_slot, roll_type),
+                    ) {
+                        sh.event(format!("error|loot_roll|{e}"));
+                    }
                 }
                 Ok(Cmd::Repop) => {
                     if let Err(e) = session.repop_request() {
@@ -7570,6 +7626,32 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 .unwrap_or_else(|e| e.into_inner())
                 .push_back(MirrorEdge::Stop { kind: *kind });
         }
+        // The group loot rolls: the feed keeps the open frames and fires `START_LOOT_ROLL` and
+        // `CANCEL_LOOT_ROLL` in the stock four-frame order.
+        ServerPacket::LootStartRoll(p) => {
+            sh.loot_rolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(LootRollPacket::Start(*p));
+        }
+        ServerPacket::LootRoll(p) => {
+            sh.loot_rolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(LootRollPacket::Roll(*p));
+        }
+        ServerPacket::LootRollWon(p) => {
+            sh.loot_rolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(LootRollPacket::Won(*p));
+        }
+        ServerPacket::LootAllPassed(p) => {
+            sh.loot_rolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(LootRollPacket::AllPassed(*p));
+        }
         // Questgiver window. The gossip menu is the VM's own (`gossip_vm`): it latches open on this
         // packet, queries the greeting it lacks, and shows the stock `GossipFrame` once the text
         // lands — the reference's `0x4e26e0`. The `BnNetGiver` snapshot keeps feeding the host's
@@ -9829,6 +9911,7 @@ pub extern "C" fn bn_net_units_clear() -> u32 {
     clear_bank(sh);
     clear_trade(sh);
     clear_duel(sh);
+    clear_loot_rolls(sh);
     sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
     clear_self_ride();
     *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
