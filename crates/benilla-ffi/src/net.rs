@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 use benilla_protocol::messages::opcode as MOVE_OP;
 use benilla_protocol::messages::{
     AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, JumpInfo, LevelUpInfo,
-    MonsterMoveFacing, Object, ObjectFields, ObjectType, ServerPacket, WhoRequest,
-    BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS, CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST,
+    MonsterMoveFacing, Object, ObjectFields, ObjectType, ServerPacket, TradeItem, TradeStatus,
+    TradeStatusExtended, WhoRequest, BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS,
+    CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST, TRADE_SLOT_COUNT,
 };
 // The client's own glue laws, read rather than re-typed: which dialog a realmd answer opens, which
 // address a logon dials, how long a realm-list query waits, and the status codes a failure names.
@@ -938,6 +939,68 @@ impl Default for BnNetParty {
     }
 }
 
+/// One owed trade line: a `GlobalStrings` key, and the player its `%s` names (0 for none).
+#[derive(Clone, Copy)]
+pub(crate) struct TradeLine {
+    pub key: &'static str,
+    pub who: u64,
+}
+
+/// The player trade's session, folded from `SMSG_TRADE_STATUS`/`_EXTENDED` on the network thread
+/// and read whole by the UI feed (`benilla-app/src/ui_trade`'s `TradeSession`, minus the bevy).
+#[derive(Clone, Default)]
+pub(crate) struct BnNetTrade {
+    /// The trade partner, set at our initiate or the accepted request.
+    pub partner: u64,
+    /// An unanswered incoming `BEGIN_TRADE`, the initiator's guid; not yet a trade.
+    pub request: u64,
+    /// Our `CMSG_INITIATE_TRADE` is live (the reference's `[0xc4bec8]`).
+    pub initiated: bool,
+    pub open: bool,
+    pub our_slots: [Option<TradeItem>; TRADE_SLOT_COUNT],
+    pub their_slots: [Option<TradeItem>; TRADE_SLOT_COUNT],
+    pub our_gold: u32,
+    pub their_gold: u32,
+    pub our_enchant: u32,
+    pub their_enchant: u32,
+    pub our_accept: bool,
+    pub their_accept: bool,
+    /// Incremented by each `OPEN_WINDOW`: the feed shows the window on every change, even if a
+    /// previous session's stale `trade_open` flag never fell, so a window cannot be missed.
+    pub open_seq: u64,
+    /// The own-edit counter `[0xc4bea8]`: an own-side status below it is stale.
+    own_edits: u32,
+    /// Each side's spell as `0x4bf2b0` last compared it, indexed by the header's side byte.
+    spell_seen: [u32; 2],
+    /// Our 0-based slots `InvalidateTradeSlot` runs on, owed to the feed.
+    invalidated: Vec<u8>,
+    /// The enchant slot's change signals owed, by side byte.
+    enchant_changed: Vec<bool>,
+    /// A closing status's canceled bit, owed to the feed, which runs the close sequence.
+    pending_close: Option<bool>,
+    /// The lines the status arms raise, owed to the UI tick.
+    lines: VecDeque<TradeLine>,
+    /// A `BACK_TO_TRADE` the server wants un-accepted: the feed sends `CMSG_UNACCEPT_TRADE`.
+    unaccept_owed: bool,
+}
+
+impl BnNetTrade {
+    /// The status handler's tail: clear the initiate latch and the pending guid.
+    fn clear_pending(&mut self) {
+        self.initiated = false;
+        self.request = 0;
+        if !self.open {
+            self.partner = 0;
+        }
+    }
+
+    /// Any change to our offer drops both accepts, as vmangos does.
+    fn own_offer_changed(&mut self) {
+        self.our_accept = false;
+        self.their_accept = false;
+    }
+}
+
 /// One tracked object: its descriptor snapshot plus the last known position.
 struct UnitRec {
     kind: u8,
@@ -1585,6 +1648,32 @@ pub(crate) enum Cmd {
     /// `CMSG_REQUEST_PARTY_MEMBER_STATS`: ask for a roster member whose object we do not hold
     /// (`0x4e83f1`), the call that gives an out-of-range party frame its bars.
     PartyMemberStatsRequest(u64),
+    /// `CMSG_INITIATE_TRADE`: ask `target` to trade.
+    TradeInitiate(u64),
+    /// `CMSG_ACCEPT_TRADE`.
+    TradeAccept,
+    /// `CMSG_UNACCEPT_TRADE`.
+    TradeUnaccept,
+    /// `CMSG_BEGIN_TRADE`, the answer to an incoming request.
+    TradeBegin,
+    /// `CMSG_CANCEL_TRADE`.
+    TradeCancel,
+    /// `CMSG_IGNORE_TRADE`, the ignored initiator's refusal.
+    TradeIgnore,
+    /// `CMSG_SET_TRADE_ITEM`: a bag position into a 0-based trade slot.
+    TradeSetItem {
+        trade_slot: u8,
+        bag: u8,
+        slot: u8,
+    },
+    /// `CMSG_CLEAR_TRADE_ITEM`.
+    TradeClearItem {
+        trade_slot: u8,
+    },
+    /// `CMSG_SET_TRADE_GOLD`, in copper.
+    TradeSetGold {
+        copper: u32,
+    },
     /// `CMSG_INSPECT`: inspect a player's public equipment view.
     Inspect(u64),
     FriendListRequest,
@@ -1861,6 +1950,8 @@ struct Shared {
     giver: Mutex<BnNetGiver>,
     /// The live group roster plus the pending-invite popup state.
     party: Mutex<BnNetParty>,
+    /// The player trade's session (`SMSG_TRADE_STATUS`/`_EXTENDED`), read by the UI feed.
+    trade: Mutex<BnNetTrade>,
     /// The open vendor/shop window (`SMSG_LIST_INVENTORY`.. closed).
     vendor: Mutex<BnNetVendor>,
     /// `SMSG_SHOW_BANK`'s banker, cleared when the stock bank frame closes.
@@ -2167,6 +2258,7 @@ fn shared() -> &'static Shared {
         loot: Mutex::new(BnNetLoot::default()),
         giver: Mutex::new(BnNetGiver::default()),
         party: Mutex::new(BnNetParty::default()),
+        trade: Mutex::new(BnNetTrade::default()),
         vendor: Mutex::new(BnNetVendor::default()),
         banker: Mutex::new(None),
         bank_errors: Mutex::new(VecDeque::new()),
@@ -3350,6 +3442,401 @@ pub(crate) fn ui_party() -> BnNetParty {
     *shared().party.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ---- the player trade ----
+
+/// The trade session, cloned.
+pub(crate) fn ui_trade() -> BnNetTrade {
+    shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// The closing status's canceled bit, taken once by the feed's close sequence.
+pub(crate) fn take_trade_close() -> Option<bool> {
+    shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_close
+        .take()
+}
+
+/// The own-side slots a status emptied, for `InvalidateTradeSlot`.
+pub(crate) fn take_trade_invalidated() -> Vec<u8> {
+    std::mem::take(
+        &mut shared()
+            .trade
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidated,
+    )
+}
+
+/// The enchant slot's change signals, by side byte (`true` = the partner's window).
+pub(crate) fn take_trade_enchant_changed() -> Vec<bool> {
+    std::mem::take(
+        &mut shared()
+            .trade
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enchant_changed,
+    )
+}
+
+/// The status lines owed to the UI tick.
+pub(crate) fn take_trade_lines() -> Vec<TradeLine> {
+    shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lines
+        .drain(..)
+        .collect()
+}
+
+/// A `BACK_TO_TRADE` that drops our accept owes `CMSG_UNACCEPT_TRADE`.
+pub(crate) fn take_trade_unaccept_owed() -> bool {
+    std::mem::take(
+        &mut shared()
+            .trade
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unaccept_owed,
+    )
+}
+
+/// What the ladder answers an incoming `BEGIN_TRADE` with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TradeAnswer {
+    /// `CMSG_BEGIN_TRADE`: the server then opens both windows.
+    Begin,
+    /// `CMSG_IGNORE_TRADE`: the initiator hears `IGNORE_YOU`.
+    Ignore,
+}
+
+/// Take the pending `BEGIN_TRADE`, answering the reference's ladder's two wire legs here: our own
+/// initiate drops it, an ignored initiator is refused, anything else becomes a fresh session.
+pub(crate) fn take_trade_request() -> Option<TradeAnswer> {
+    let sh = shared();
+    let mut t = sh.trade.lock().unwrap_or_else(|e| e.into_inner());
+    let partner = t.request;
+    t.request = 0;
+    if partner == 0 {
+        return None;
+    }
+    if t.initiated {
+        return None;
+    }
+    let ignored = sh
+        .ignored
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&partner);
+    if ignored {
+        return Some(TradeAnswer::Ignore);
+    }
+    let lines = std::mem::take(&mut t.lines);
+    let open_seq = t.open_seq;
+    *t = BnNetTrade {
+        partner,
+        lines,
+        open_seq,
+        ..Default::default()
+    };
+    Some(TradeAnswer::Begin)
+}
+
+/// Our `CMSG_INITIATE_TRADE` goes out: a fresh session with the target as partner, and the
+/// `ERR_INITIATE_TRADE_S` line the reference parks in its name cache.
+pub(crate) fn note_trade_initiate(target: u64) {
+    let mut t = shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let lines = std::mem::take(&mut t.lines);
+    let open_seq = t.open_seq;
+    *t = BnNetTrade {
+        partner: target,
+        initiated: true,
+        lines,
+        open_seq,
+        ..Default::default()
+    };
+    t.lines.push_back(TradeLine {
+        key: "ERR_INITIATE_TRADE_S",
+        who: target,
+    });
+}
+
+/// We pressed Trade: the optimistic local accept beside `CMSG_ACCEPT_TRADE`.
+pub(crate) fn note_trade_accept() {
+    shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .our_accept = true;
+}
+
+/// `CancelTradeAccept`'s local half.
+pub(crate) fn note_trade_unaccept() {
+    let mut t = shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    t.our_accept = false;
+    t.own_edits = t.own_edits.wrapping_add(1);
+}
+
+/// Our gold offer, set client-side: vmangos sends it to the partner only.
+pub(crate) fn note_trade_gold(copper: u32) {
+    let mut t = shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !t.open {
+        return;
+    }
+    t.our_gold = copper;
+    t.own_edits = t.own_edits.wrapping_add(1);
+    t.own_offer_changed();
+}
+
+/// Our item in trade slot `id_1based`, taken from the bag row it was placed from.
+pub(crate) fn note_trade_own_item(id: u32, row: &BnNetInvItem) {
+    let mut t = shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(cell) = id
+        .checked_sub(1)
+        .map(|i| i as usize)
+        .filter(|&i| i < TRADE_SLOT_COUNT)
+    else {
+        return;
+    };
+    if !t.open {
+        return;
+    }
+    t.our_slots[cell] = Some(TradeItem {
+        entry: row.entry,
+        display_id: row.info.display_id,
+        count: row.count.max(1),
+        wrapped: false,
+        gift_creator: 0,
+        perm_enchant: 0,
+        creator: 0,
+        charges: 0,
+        suffix_factor: 0,
+        random_prop_id: 0,
+        lock_id: 0,
+        max_durability: row.max_durability,
+        durability: row.durability,
+    });
+    t.own_edits = t.own_edits.wrapping_add(1);
+    t.own_offer_changed();
+}
+
+/// Our trade slot `id_1based` cleared client-side.
+pub(crate) fn note_trade_own_clear(id: u32) {
+    let mut t = shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(cell) = id
+        .checked_sub(1)
+        .map(|i| i as usize)
+        .filter(|&i| i < TRADE_SLOT_COUNT)
+    else {
+        return;
+    };
+    if !t.open {
+        return;
+    }
+    t.our_slots[cell] = None;
+    t.own_edits = t.own_edits.wrapping_add(1);
+    t.own_offer_changed();
+}
+
+/// `CloseTrade`'s close core: the window shuts, and the feed fires `TRADE_CLOSED` on the edge.
+pub(crate) fn close_trade_local() {
+    let mut t = shared()
+        .trade
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !t.open {
+        return;
+    }
+    let lines = std::mem::take(&mut t.lines);
+    let open_seq = t.open_seq;
+    *t = BnNetTrade {
+        pending_close: Some(false),
+        lines,
+        open_seq,
+        ..Default::default()
+    };
+}
+
+/// A session teardown is not a trade event: the session is dropped with the link, and the feed
+/// closes whatever window its edge left open.
+fn clear_trade(sh: &Shared) {
+    *sh.trade.lock().unwrap_or_else(|e| e.into_inner()) = BnNetTrade::default();
+}
+
+/// One player name, if the server has answered its query.
+pub(crate) fn ui_name(guid: u64) -> Option<String> {
+    shared()
+        .names
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&guid)
+        .cloned()
+}
+
+/// A status arm's line: a plain key, or one whose `%s` waits for a player's name.
+enum TradeMsg {
+    Plain(&'static str),
+    Naming(&'static str),
+}
+
+/// `SMSG_TRADE_STATUS`'s line table (`0x4bf720`'s arms), as `benilla-app`'s `status_message`.
+fn trade_status_msg(status: TradeStatus) -> Option<TradeMsg> {
+    Some(match status {
+        TradeStatus::Busy | TradeStatus::Busy2 => TradeMsg::Naming("ERR_PLAYER_BUSY_S"),
+        TradeStatus::IgnoreYou => TradeMsg::Naming("ERR_IGNORING_YOU_S"),
+        TradeStatus::Canceled => TradeMsg::Plain("ERR_TRADE_CANCELLED"),
+        TradeStatus::NoTarget => TradeMsg::Plain("ERR_GENERIC_NO_TARGET"),
+        TradeStatus::Complete => TradeMsg::Plain("ERR_TRADE_COMPLETE"),
+        TradeStatus::TargetTooFar => TradeMsg::Plain("ERR_TRADE_TOO_FAR"),
+        TradeStatus::WrongFaction => TradeMsg::Plain("ERR_PLAYER_WRONG_FACTION"),
+        TradeStatus::YouStunned => TradeMsg::Plain("ERR_GENERIC_STUNNED"),
+        TradeStatus::TargetStunned => TradeMsg::Plain("ERR_TARGET_STUNNED"),
+        TradeStatus::YouDead => TradeMsg::Plain("ERR_PLAYER_DEAD"),
+        TradeStatus::TargetDead => TradeMsg::Plain("ERR_TRADE_TARGET_DEAD"),
+        TradeStatus::YouLogout => TradeMsg::Plain("ERR_LOGGING_OUT"),
+        TradeStatus::TargetLogout => TradeMsg::Plain("ERR_TARGET_LOGGING_OUT"),
+        TradeStatus::TrialAccount => TradeMsg::Plain("ERR_RESTRICTED_ACCOUNT"),
+        TradeStatus::OnlyConjured { .. } => TradeMsg::Plain("ERR_TRADE_WRONG_REALM"),
+        _ => return None,
+    })
+}
+
+/// `SMSG_TRADE_STATUS`, arm for arm the reference's dispatcher: the line first, then the arm, then
+/// the tail's clear on the codes that do not skip it.
+fn on_trade_status(status: TradeStatus, sh: &Shared) {
+    let mut t = sh.trade.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(msg) = trade_status_msg(status) {
+        match msg {
+            TradeMsg::Plain(key) => t.lines.push_back(TradeLine { key, who: 0 }),
+            TradeMsg::Naming(key) => {
+                if t.initiated && t.partner != 0 {
+                    let who = t.partner;
+                    t.lines.push_back(TradeLine { key, who });
+                }
+            }
+        }
+    }
+    let closing = matches!(
+        status,
+        TradeStatus::Canceled
+            | TradeStatus::Complete
+            | TradeStatus::CloseWindow { .. }
+            | TradeStatus::Unknown13
+    );
+    if closing {
+        t.our_gold = 0;
+        t.their_gold = 0;
+    }
+    match status {
+        TradeStatus::BeginTrade { partner } => t.request = partner,
+        TradeStatus::OpenWindow => {
+            t.open = true;
+            t.open_seq = t.open_seq.wrapping_add(1);
+            t.own_edits = 1;
+        }
+        TradeStatus::Accept => t.their_accept = true,
+        TradeStatus::Rejected => t.their_accept = false,
+        TradeStatus::BackToTrade => {
+            if t.our_accept {
+                t.unaccept_owed = true;
+            }
+            t.our_accept = false;
+            t.their_accept = false;
+        }
+        TradeStatus::Canceled | TradeStatus::Complete | TradeStatus::CloseWindow { .. } => {
+            let canceled = status == TradeStatus::Canceled;
+            let lines = std::mem::take(&mut t.lines);
+            let open_seq = t.open_seq;
+            *t = BnNetTrade {
+                pending_close: Some(canceled),
+                lines,
+                open_seq,
+                ..Default::default()
+            };
+        }
+        TradeStatus::OnlyConjured { slot } => {
+            const MONEY: u8 = 0xff;
+            if slot == MONEY {
+                t.our_gold = 0;
+            } else if let Some(cell) = t.our_slots.get_mut(usize::from(slot)) {
+                if cell.take().is_some() {
+                    t.invalidated.push(slot);
+                }
+            }
+        }
+        TradeStatus::Busy
+        | TradeStatus::Busy2
+        | TradeStatus::NoTarget
+        | TradeStatus::TargetTooFar
+        | TradeStatus::WrongFaction
+        | TradeStatus::Unknown13
+        | TradeStatus::IgnoreYou
+        | TradeStatus::YouStunned
+        | TradeStatus::TargetStunned
+        | TradeStatus::YouDead
+        | TradeStatus::TargetDead
+        | TradeStatus::YouLogout
+        | TradeStatus::TargetLogout
+        | TradeStatus::TrialAccount => t.clear_pending(),
+        TradeStatus::Unknown(_) => {}
+    }
+}
+
+/// `SMSG_TRADE_STATUS_EXTENDED`: replace one side's offer, dropping both accepts, with a stale
+/// own-side status dropped whole.
+fn on_trade_extended(ext: &TradeStatusExtended, sh: &Shared) {
+    let mut t = sh.trade.lock().unwrap_or_else(|e| e.into_inner());
+    if !ext.their_window && ext.sequence < t.own_edits {
+        return;
+    }
+    if !ext.their_window {
+        let mut emptied = Vec::new();
+        for (i, (old, new)) in t.our_slots.iter().zip(ext.slots.iter()).enumerate() {
+            if old.is_some() && new.is_none() {
+                emptied.push(i as u8);
+            }
+        }
+        t.invalidated.extend(emptied);
+    }
+    let index = usize::from(ext.their_window);
+    if t.spell_seen[index] != ext.enchant_spell_id {
+        t.spell_seen[index] = ext.enchant_spell_id;
+        t.enchant_changed.push(ext.their_window);
+    }
+    if ext.their_window {
+        t.their_slots = ext.slots;
+        t.their_gold = ext.gold;
+        t.their_enchant = ext.enchant_spell_id;
+    } else {
+        t.our_slots = ext.slots;
+        t.our_gold = ext.gold;
+        t.our_enchant = ext.enchant_spell_id;
+    }
+    t.own_offer_changed();
+}
+
+
 /// Every occupied inventory slot, in client order.
 pub(crate) fn ui_inventory() -> Vec<BnNetInvItem> {
     inventory_rows(shared())
@@ -3788,6 +4275,7 @@ fn worker(
             Ok(Cmd::Enter(guid)) => {
                 sh.self_guid.store(guid, Ordering::SeqCst);
                 clear_bank(sh);
+                clear_trade(sh);
                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 sh.go_templates
                     .lock()
@@ -3830,10 +4318,12 @@ fn worker(
                         match run_world(&mut session, &rx, sh) {
                             WorldExit::Closed => {
                                 clear_bank(sh);
+                                clear_trade(sh);
                                 return;
                             }
                             WorldExit::LoginRefused(result) => {
                                 clear_bank(sh);
+                                clear_trade(sh);
                                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3868,6 +4358,7 @@ fn worker(
                             // a logout, so the roster refreshes without re-authenticating.
                             WorldExit::LoggedOut => {
                                 clear_bank(sh);
+                                clear_trade(sh);
                                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 // The parked character's pose belongs to its session:
@@ -4705,6 +5196,82 @@ fn run_world(
                         &benilla_protocol::messages::request_party_member_stats(guid),
                     ) {
                         sh.event(format!("error|group|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeInitiate(target)) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_INITIATE_TRADE,
+                        &benilla_protocol::messages::initiate_trade(target),
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeBegin) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_BEGIN_TRADE,
+                        &[],
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeAccept) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_ACCEPT_TRADE,
+                        &benilla_protocol::messages::accept_trade(),
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeUnaccept) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_UNACCEPT_TRADE,
+                        &[],
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeCancel) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_CANCEL_TRADE,
+                        &[],
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeIgnore) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_IGNORE_TRADE,
+                        &[],
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeSetItem {
+                    trade_slot,
+                    bag,
+                    slot,
+                }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_SET_TRADE_ITEM,
+                        &benilla_protocol::messages::set_trade_item(trade_slot, bag, slot),
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeClearItem { trade_slot }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_CLEAR_TRADE_ITEM,
+                        &benilla_protocol::messages::clear_trade_item(trade_slot),
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::TradeSetGold { copper }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_SET_TRADE_GOLD,
+                        &benilla_protocol::messages::set_trade_gold(copper),
+                    ) {
+                        sh.event(format!("error|trade|{e}"));
                     }
                 }
                 Ok(Cmd::Inspect(guid)) => {
@@ -6724,6 +7291,11 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 .unwrap_or_else(|e| e.into_inner())
                 .push_back(*result);
         }
+        // The trade window's state machine and its two offers, folded on the network thread; the
+        // UI feed pushes the session into the VM and fires `TRADE_SHOW`/`TRADE_CLOSED` and the
+        // per-slot events.
+        ServerPacket::TradeStatus { status } => on_trade_status(*status, sh),
+        ServerPacket::TradeStatusExtended { state } => on_trade_extended(state, sh),
         // Questgiver window. The gossip menu is the VM's own (`gossip_vm`): it latches open on this
         // packet, queries the greeting it lacks, and shows the stock `GossipFrame` once the text
         // lands — the reference's `0x4e26e0`. The `BnNetGiver` snapshot keeps feeding the host's
@@ -8981,6 +9553,7 @@ pub extern "C" fn bn_net_units_clear() -> u32 {
     let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
     let sh = shared();
     clear_bank(sh);
+    clear_trade(sh);
     sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
     clear_self_ride();
     *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;

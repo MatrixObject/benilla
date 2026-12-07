@@ -21,7 +21,7 @@ use benilla_formats::{
     QuestHeaderNames, QuestTagNames, Reaction, SkillLineCatalog, SpellCatalog,
 };
 use benilla_protocol::messages::{
-    ObjectFields, BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST,
+    ObjectFields, TradeItem, BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_PACK_FIRST,
 };
 
 use crate::net::find_equip_slot;
@@ -31,9 +31,9 @@ use benilla_ui::script::{
     HeldInput, InspectView, InvSlotView, InventorySlots, LootRow, LootState, MerchantItem,
     MerchantState, NearestMode, PartyMemberInfo, PartyRequest, PartyState, PlayerRecord,
     QuestAction, QuestPanel, QuestState, ScriptCall, ScriptValue, SelectionRequest, SessionRequest,
-    ShapeshiftFormView, SpellBookState, SpellSlotView, SpellTabView, UiScript, UnitBase,
-    UnitCombatStats, UnitGuids, UnitReach, UnitState, UnitTokenParse, UseArm, UseFork, VmKind,
-    WornDisplay, EQUIPMENT_BAG,
+    ShapeshiftFormView, SpellBookState, SpellSlotView, SpellTabView, TradeSideState, TradeSlotItem,
+    TradeState, UiScript, UnitBase, UnitCombatStats, UnitGuids, UnitReach, UnitState,
+    UnitTokenParse, UseArm, UseFork, VmKind, WornDisplay, EQUIPMENT_BAG,
 };
 
 use crate::item_vm::ItemVm;
@@ -442,6 +442,21 @@ struct Feed {
 
     /// The pending group invite the VM was last told about, whose edge is `PARTY_INVITE_REQUEST`.
     invite: Option<String>,
+
+    /// The trade offer last pushed, `None` while no trade window is up (the reference's
+    /// `WindowMemo<Option<TradeState>>`): the diff that fires the per-slot events.
+    trade_last: Option<TradeState>,
+    /// Whether the trade window is up in the VM, so the open and close edges fire once.
+    trade_open: bool,
+    /// The session's `OPEN_WINDOW` generation last shown, so every new trade shows its window.
+    trade_open_seq: u64,
+    /// The accept pair last signalled (`TRADE_ACCEPT_UPDATE`).
+    trade_accept: (bool, bool),
+    /// The money offers last signalled, so `PLAYER_TRADE_MONEY`/`TRADE_MONEY_CHANGED` ride a change.
+    trade_player_gold: u32,
+    trade_their_gold: u32,
+    /// Status lines whose `%s` still waits for a name query.
+    trade_lines: Vec<net::TradeLine>,
 }
 
 /// Which binding-held movement axes are down; the world frame's `MoveForwardStart`/`Stop` pair
@@ -543,6 +558,13 @@ impl Feed {
             talent_vm: crate::talent_vm::TalentVm::default(),
             forms: Vec::new(),
             invite: None,
+            trade_last: None,
+            trade_open: false,
+            trade_open_seq: 0,
+            trade_accept: (false, false),
+            trade_player_gold: 0,
+            trade_their_gold: 0,
+            trade_lines: Vec::new(),
         }
     }
 }
@@ -1546,6 +1568,223 @@ impl Feed {
         }
     }
 
+    /// One Lua row for a wire trade slot: name, icon, quality and link from the template cache; a
+    /// template still in flight leaves them nil, exactly the reference's unresolved row.
+    fn trade_slot_row(item: &TradeItem, ours: bool, enchant: Option<String>, cats: Option<&Catalogs>) -> TradeSlotItem {
+        net::ask_item_template(item.entry);
+        let template = net::ui_item_template(item.entry);
+        let (name, quality, inventory_type, texture) = match &template {
+            Some(t) => (
+                (!t.name.is_empty()).then(|| t.name.clone()),
+                Some(t.quality),
+                t.inventory_type,
+                cats.and_then(|c| c.items.as_ref())
+                    .and_then(|d| d.get(t.display_info_id))
+                    .and_then(|d| norm_icon(d.icon.clone()))
+                    .or_else(|| Some("Interface\\Icons\\INV_Misc_QuestionMark".to_string())),
+            ),
+            None => (None, None, 0, None),
+        };
+        let link = match (name.as_deref(), quality) {
+            (Some(n), Some(q)) => Some(item_link(item.entry, n, q)),
+            _ => None,
+        };
+        TradeSlotItem {
+            item_id: item.entry,
+            name,
+            texture,
+            count: item.count.max(1),
+            quality,
+            inventory_type,
+            lock_id: item.lock_id,
+            object_flags: ours.then_some(0),
+            wrapped: item.wrapped,
+            gift_creator: None,
+            enchantment: enchant,
+            link,
+        }
+    }
+
+    /// The trade session as the VM's two offers (`benilla-app/src/ui_trade`'s `snapshot`): our
+    /// window carries the spell the partner cast on our slot 7, theirs the one we cast.
+    fn trade_state(&self, trade: &net::BnNetTrade, cats: Option<&Catalogs>) -> TradeState {
+        let spell_name = |id: u32| -> Option<String> {
+            (id != 0)
+                .then(|| cats.and_then(|c| c.spells.as_ref()).and_then(|s| s.get(id)))
+                .flatten()
+                .map(|d| d.name.clone())
+        };
+        let side = |items: &[Option<TradeItem>; 7], ours: bool, enchant: Option<String>| {
+            let mut slots: [Option<TradeSlotItem>; 7] = Default::default();
+            for (i, slot) in items.iter().enumerate() {
+                slots[i] = slot.map(|item| {
+                    let e = (i == 6).then(|| enchant.clone()).flatten();
+                    Feed::trade_slot_row(&item, ours, e, cats)
+                });
+            }
+            TradeSideState {
+                slots,
+                gold: if ours { trade.our_gold } else { trade.their_gold },
+            }
+        };
+        TradeState {
+            player: side(
+                &trade.our_slots,
+                true,
+                spell_name(trade.their_enchant),
+            ),
+            target: side(&trade.their_slots, false, spell_name(trade.our_enchant)),
+        }
+    }
+
+    /// Push the trade session into the VM and fire its events on a change. The open edge fires
+    /// `TRADE_SHOW`, the close edge `TRADE_REQUEST_CANCEL` (a server cancel), the unlocks and
+    /// `TRADE_CLOSED`; the per-slot events ride the offer diff (`feed_trade`).
+    fn push_trade(&mut self, script: &mut UiScript, cats: Option<&Catalogs>) {
+        let trade = net::ui_trade();
+
+        // The close edge: a closing status or a session teardown left the VM's window up.
+        if self.trade_open && !trade.open {
+            let canceled = net::take_trade_close().unwrap_or(false);
+            // The closing statuses zero both offers before their dispatch (`0x5d4884`).
+            script.zero_trade_gold();
+            if canceled {
+                fire(script, "TRADE_REQUEST_CANCEL", Vec::new());
+            }
+            script.unlock_trade_items();
+            script.close_trade_window();
+            fire(script, "TRADE_CLOSED", Vec::new());
+            self.trade_open = false;
+            self.trade_last = None;
+            self.trade_accept = (false, false);
+            self.trade_player_gold = 0;
+            self.trade_their_gold = 0;
+        } else {
+            // A close for a trade this VM never opened (a refused initiate) is consumed here.
+            let _ = net::take_trade_close();
+        }
+
+        // `InvalidateTradeSlot` on our slots (`0x4bfbd0`): the unlock and its own
+        // `TRADE_PLAYER_ITEM_CHANGED`, before the push diff.
+        for slot in net::take_trade_invalidated() {
+            script.invalidate_trade_slot(slot);
+        }
+        let enchant_changed = net::take_trade_enchant_changed();
+
+        let open = trade.open;
+        let opened = open && trade.open_seq != self.trade_open_seq;
+        if opened {
+            // The open clears both offers and our item table before anything is placed.
+            script.open_trade_window();
+            self.trade_last = None;
+            self.trade_open_seq = trade.open_seq;
+        }
+        let fresh = open.then(|| self.trade_state(&trade, cats));
+        let changed = fresh != self.trade_last;
+        let held_player = script.trade_player_slots();
+        let source_moved = |i: usize| {
+            let new = fresh.as_ref().map(|f| &f.player.slots[i]);
+            let old = self.trade_last.as_ref().map(|l| &l.player.slots[i]);
+            new != old
+        };
+        if changed {
+            let mut pushed = fresh.clone();
+            // Our column as `ClickTradeButton` left it: a slot whose source has not moved keeps the
+            // VM's value, so a click the session has not caught up with is not rolled back.
+            if let (Some(p), Some(held), Some(_)) = (pushed.as_mut(), held_player.as_ref(), &self.trade_last) {
+                for (i, slot) in p.player.slots.iter_mut().enumerate() {
+                    if !source_moved(i) {
+                        *slot = held[i].clone();
+                    }
+                }
+            }
+            script.set_trade(pushed);
+        }
+        // The per-slot repaints, arg1 the 1-based slot; an offer change signals nothing else.
+        if changed && open && !opened {
+            if let (Some(new), Some(old)) = (fresh.as_ref(), self.trade_last.as_ref()) {
+                let record = |s: &Option<TradeSlotItem>| s.as_ref().map(|s| (s.item_id, s.count, s.lock_id));
+                let held = held_player.as_ref().unwrap_or(&old.player.slots);
+                let item = |s: &Option<TradeSlotItem>| s.as_ref().map(|s| (s.item_id, s.count));
+                for i in 0..7 {
+                    if source_moved(i) && item(&new.player.slots[i]) != item(&held[i]) {
+                        fire(
+                            script,
+                            "TRADE_PLAYER_ITEM_CHANGED",
+                            vec![ScriptValue::Int(i as i64 + 1)],
+                        );
+                    }
+                }
+                for i in 0..7 {
+                    if record(&new.target.slots[i]) != record(&old.target.slots[i]) {
+                        fire(
+                            script,
+                            "TRADE_TARGET_ITEM_CHANGED",
+                            vec![ScriptValue::Int(i as i64 + 1)],
+                        );
+                    }
+                }
+            }
+        }
+        // The enchant slot's spell, after the slots: the spell we cast repaints their slot 7, the
+        // one they cast repaints ours.
+        for partner_window in enchant_changed {
+            let event = if partner_window {
+                "TRADE_PLAYER_ITEM_CHANGED"
+            } else {
+                "TRADE_TARGET_ITEM_CHANGED"
+            };
+            fire(script, event, vec![ScriptValue::Int(7)]);
+        }
+        // The status arms' lines, whose `%s` waits for the name cache.
+        self.trade_lines.extend(net::take_trade_lines());
+        let mut waiting = Vec::new();
+        for line in std::mem::take(&mut self.trade_lines) {
+            let mut text = localized_label(script, line.key).unwrap_or_else(|| line.key.to_string());
+            if line.who != 0 {
+                match net::ui_name(line.who) {
+                    Some(name) => text = text.replace("%s", &name),
+                    None => {
+                        let _ = net::send_cmd(net::Cmd::NameQuery { guid: line.who });
+                        waiting.push(line);
+                        continue;
+                    }
+                }
+            }
+            fire(script, "UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
+        }
+        self.trade_lines = waiting;
+        if opened {
+            fire(script, "TRADE_SHOW", Vec::new());
+        }
+        // `TRADE_ACCEPT_UPDATE(mine, theirs)` on any change while open.
+        let accept = (trade.our_accept, trade.their_accept);
+        if open && accept != self.trade_accept {
+            fire(
+                script,
+                "TRADE_ACCEPT_UPDATE",
+                vec![
+                    ScriptValue::Int(i64::from(accept.0)),
+                    ScriptValue::Int(i64::from(accept.1)),
+                ],
+            );
+        }
+        self.trade_accept = if open { accept } else { (false, false) };
+        // Our gold reaches the money input through `PLAYER_TRADE_MONEY`; the partner's through
+        // `TRADE_MONEY_CHANGED`.
+        if open && trade.our_gold != self.trade_player_gold {
+            fire(script, "PLAYER_TRADE_MONEY", Vec::new());
+        }
+        self.trade_player_gold = if open { trade.our_gold } else { 0 };
+        if open && trade.their_gold != self.trade_their_gold {
+            fire(script, "TRADE_MONEY_CHANGED", Vec::new());
+        }
+        self.trade_their_gold = if open { trade.their_gold } else { 0 };
+
+        self.trade_last = fresh;
+        self.trade_open = open;
+    }
+
     fn push_slow(
         &mut self,
         script: &mut UiScript,
@@ -1579,11 +1818,19 @@ impl Feed {
         for (i, m) in party.members.iter().take(4).enumerate() {
             party_guids[i] = m.guid;
         }
-        // The `npc` token names the conversation's creature. The quest panel's own row wins while
-        // it is open; after a merchant or bank window opens behind `SMSG_GOSSIP_COMPLETE` the
-        // giver cell is empty and the reference's interaction cell (`[0xb4e2d0]`) is what
+        // The `npc` token names the conversation's creature. The trade partner wins while the
+        // window is up (`TradeFrame`'s recipient is `UnitName("npc")`, and the reference registers
+        // the trade in its conversation cell). The quest panel's own row wins while it is open;
+        // after a merchant or bank window opens behind `SMSG_GOSSIP_COMPLETE` the giver cell is
+        // empty and the reference's interaction cell (`[0xb4e2d0]`) is what
         // `MerchantFrame.lua:68`'s `SetPortraitTexture(..., "NPC")` still resolves.
-        let npc_token = if giver.npc != 0 {
+        let trade_partner = {
+            let trade = net::ui_trade();
+            if trade.open { trade.partner } else { 0 }
+        };
+        let npc_token = if trade_partner != 0 {
+            trade_partner
+        } else if giver.npc != 0 {
             giver.npc
         } else {
             net::ui_interaction_npc()
@@ -1710,6 +1957,11 @@ impl Feed {
             }
             self.invite = pending;
         }
+
+        // The trade window's offers and edges (`SMSG_TRADE_STATUS`/`_EXTENDED`). The partner's
+        // token is `npc` in the reference; here `InitiateTrade` resolves its own token, so only the
+        // window state has to reach the VM.
+        self.push_trade(script, cats);
 
         // The client signals `PLAYER_TARGET_CHANGED` from `SetSelection` (`0x4b7b02`); here the
         // server's mirrored descriptor is the only news of a selection, and this pass is where it
@@ -3801,6 +4053,77 @@ pub(crate) fn intents(script: &mut UiScript) {
             }
             _ => {}
         }
+    }
+
+    // Trade: the incoming request's automatic answer, the unit menu's Trade row and the window's
+    // verbs (`drain_trade`). A placement's echo never comes back to the placer, so our own offer
+    // is filled here from the bag row the cursor named.
+    if let Some(answer) = net::take_trade_request() {
+        let cmd = match answer {
+            net::TradeAnswer::Begin => Cmd::TradeBegin,
+            net::TradeAnswer::Ignore => Cmd::TradeIgnore,
+        };
+        let _ = net::send_cmd(cmd);
+    }
+    for token in script.take_trade_initiates() {
+        let guid = token_guid(&token);
+        if guid != 0 && benilla_protocol::guid::is_player(guid) {
+            net::note_trade_initiate(guid);
+            let _ = net::send_cmd(Cmd::TradeInitiate(guid));
+        }
+    }
+    let trade_open = net::ui_trade().open;
+    if trade_open && script.take_trade_accept() {
+        net::note_trade_accept();
+        let _ = net::send_cmd(Cmd::TradeAccept);
+    }
+    if trade_open && script.take_trade_unaccept() {
+        net::note_trade_unaccept();
+        let _ = net::send_cmd(Cmd::TradeUnaccept);
+    }
+    if net::take_trade_unaccept_owed() {
+        let _ = net::send_cmd(Cmd::TradeUnaccept);
+    }
+    for copper in script.take_trade_money() {
+        net::note_trade_gold(copper);
+        let _ = net::send_cmd(Cmd::TradeSetGold { copper });
+    }
+    for (id, bag, slot) in script.take_trade_set_items() {
+        let Some((wire_bag, wire_slot)) = lua_wire_pos(bag, slot) else {
+            script.return_unsent_trade_item(id);
+            continue;
+        };
+        if let Some(row) = inv_row_at((wire_bag, wire_slot)) {
+            net::note_trade_own_item(id, &row);
+        }
+        if let Some(trade_slot) = id.checked_sub(1).and_then(|n| u8::try_from(n).ok()) {
+            let _ = net::send_cmd(Cmd::TradeSetItem {
+                trade_slot,
+                bag: wire_bag,
+                slot: wire_slot,
+            });
+        }
+    }
+    for id in script.take_trade_clear_items() {
+        net::note_trade_own_clear(id);
+        if let Some(trade_slot) = id.checked_sub(1).and_then(|n| u8::try_from(n).ok()) {
+            let _ = net::send_cmd(Cmd::TradeClearItem { trade_slot });
+        }
+    }
+    if script.take_trade_close() {
+        // `CloseTrade` after a server close (the stock `TRADE_CLOSED` handler hides the frame,
+        // whose OnHide calls `CloseTrade`) must not put a cancel on the wire: vmangos would
+        // answer the stale cancel with `CANCELED`, and its line would print after every trade.
+        if net::ui_trade().open {
+            net::close_trade_local();
+            let _ = net::send_cmd(Cmd::TradeCancel);
+        }
+    }
+    if script.take_trade_begin() {
+        let _ = net::send_cmd(Cmd::TradeBegin);
+    }
+    if script.take_trade_cancel() {
+        let _ = net::send_cmd(Cmd::TradeCancel);
     }
 
     // Channel verbs, emotes and `/random`, in the stock handlers' call order.
