@@ -439,6 +439,9 @@ struct Feed {
 
     /// The stance bar's last pushed rows: the stock `ShapeshiftBar` rebuilds from these.
     forms: Vec<ShapeshiftFormView>,
+
+    /// The pending group invite the VM was last told about, whose edge is `PARTY_INVITE_REQUEST`.
+    invite: Option<String>,
 }
 
 /// Which binding-held movement axes are down; the world frame's `MoveForwardStart`/`Stop` pair
@@ -539,6 +542,7 @@ impl Feed {
             spell_vm: crate::spell_vm::SpellVm::default(),
             talent_vm: crate::talent_vm::TalentVm::default(),
             forms: Vec::new(),
+            invite: None,
         }
     }
 }
@@ -1684,6 +1688,27 @@ impl Feed {
             };
             let state = make(guid).or_else(|| party_fallback[i].clone());
             self.push_unit(script, token, state);
+        }
+
+        // `SMSG_GROUP_INVITE` holds the pending invite in the net thread's party mirror; the stock
+        // dialog only opens on the `PARTY_INVITE_REQUEST` edge, and closes on `PARTY_INVITE_CANCEL`
+        // (accept, decline or the inviter's cancel all clear the mirror).
+        let pending = if party.invite != 0 {
+            let inviter = cstr(&party.inviter);
+            (!inviter.is_empty()).then_some(inviter)
+        } else {
+            None
+        };
+        if pending != self.invite {
+            match &pending {
+                Some(inviter) => fire(
+                    script,
+                    "PARTY_INVITE_REQUEST",
+                    vec![ScriptValue::Str(inviter.clone())],
+                ),
+                None => fire(script, "PARTY_INVITE_CANCEL", Vec::new()),
+            }
+            self.invite = pending;
         }
 
         // The client signals `PLAYER_TARGET_CHANGED` from `SetSelection` (`0x4b7b02`); here the

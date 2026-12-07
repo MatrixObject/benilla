@@ -8954,6 +8954,19 @@ fn unit_row(guid: u64, rec: &UnitRec) -> BnNetUnit {
                 && flags & UNIT_FLAG_LOOT_SUPPRESS == 0
             {
                 50
+            } else if gait == 0 {
+                // `0x5fd550`: a still unit holds the pose in `UNIT_FIELD_BYTES_1` byte 0.
+                // Sit 97, Sleep 100, Kneel 115; the chair lows/mids/highs are 102/103/104.
+                // Movement outranks the pose, which is why this sits under `gait == 0`.
+                match f.unit_stand_state() {
+                    1 => 97,
+                    3 => 100,
+                    4 => 102,
+                    5 => 103,
+                    6 => 104,
+                    8 => 115,
+                    _ => gait,
+                }
             } else {
                 gait
             }
