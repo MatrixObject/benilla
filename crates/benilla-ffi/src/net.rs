@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use benilla_protocol::messages::opcode as MOVE_OP;
 use benilla_protocol::messages::{
-    AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, LevelUpInfo,
+    AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, JumpInfo, LevelUpInfo,
     MonsterMoveFacing, Object, ObjectFields, ObjectType, ServerPacket, WhoRequest,
     BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS, CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST,
 };
@@ -951,7 +951,46 @@ struct UnitRec {
     /// smooths it; `None` while the wire owns the pose, so a body re-seeds from the pose it
     /// stops at when it starts walking again.
     disp: Option<DispFacing>,
+    /// The last relayed player `MOVEMENTFLAGS` word from a `MSG_MOVE_*` (`0` for creatures,
+    /// which the server moves with `SMSG_MONSTER_MOVE`). Free players have no spline, so this
+    /// word is the only gait source the reference's picker (`0x5fd100`) reads for them.
+    move_flags: u32,
+    /// The airborne arc a relayed jump launched: sampled between the ~2 Hz `MSG_MOVE_*`
+    /// packets so a remote body rises and falls on screen instead of stepping through the
+    /// two or three poses the server sends (`MovementInfo`'s jump tail is what the client
+    /// extrapolates with).
+    jump_arc: Option<JumpArc>,
 }
+
+/// A remote player's take-off state for the arc between relays: `z(t) = z0 + vz·t − ½g·t²`.
+#[derive(Clone, Copy)]
+struct JumpArc {
+    /// The launch instant, back-dated by the relay's `fall_time` so a body first seen mid-air
+    /// starts at the phase its packet says it is in.
+    t0: std::time::Instant,
+    /// The launch height (yd).
+    z0: f32,
+    /// Upward launch speed (yd/s), the wire's down-positive `zspeed` negated.
+    vz: f32,
+}
+
+/// `MOVEFLAG_FALLING` (`MovementInfo.h`, the 1.12 client's JUMPING/FALLING bit): set for the
+/// whole airborne arc, and the flag whose arriving/clearing edges are the jump and the landing.
+const MOVE_FLAG_FALLING: u32 = 0x2000;
+/// `MOVEFLAG_FALLINGFAR`: a jump latches it 1/9 yd under its launch height, a step-off after
+/// 500 ms; the reference swaps the Jump hang for the Fall loop when it is set.
+const MOVE_FLAG_FALLING_FAR: u32 = 0x4000;
+/// `MOVEFLAG_WALK_MODE`: it scales the gait's rate, never the clip choice here.
+const MOVE_FLAG_WALK_MODE: u32 = 0x100;
+/// The horizontal direction bits: forward, back, strafe left, strafe right.
+const MOVE_FLAG_ANY_MOVE: u32 = 0x1 | 0x2 | 0x4 | 0x8;
+/// `MOVEFLAG_ONTRANSPORT`: the pose (and any arc) is deck-local.
+const MOVE_FLAG_ON_TRANSPORT: u32 = 0x0200_0000;
+/// The jump's gravity (vmangos `ExtrapolateMovement`), yd/s².
+const GRAVITY: f32 = 19.291_105;
+/// JumpStart's (37) authored length, the hand-over to the Jump hang (38); every shipped player
+/// M2 authors 833 ms (`player::JUMP_ENTER_MS`).
+const JUMP_START_CLIP_MS: u32 = 833;
 
 /// A stationary body's display-facing state: benilla-app's `DisplayFacing`
 /// (`net/motion/facing.rs`), the client's `CGUnit+0xc94` yaw and `+0xc9c..+0xca8` delta ring.
@@ -972,17 +1011,43 @@ struct DispFacing {
 /// back to where it began the moment it stopped (the "回到原点"/stutter report).
 fn effective_pose(rec: &UnitRec) -> ([f32; 3], f32) {
     let now = std::time::Instant::now();
-    let wire = match &rec.spline {
+    let mut wire = match &rec.spline {
         Some(s) => {
             let (pos, facing, _pitch) = s.sample(now);
             (pos, facing.unwrap_or(rec.facing))
         }
         None => (rec.pos, rec.facing),
     };
+    // Airborne between relayed poses: replay the take-off arc so a remote jump is a curve,
+    // not the two or three stepped heights the ~2 Hz `MSG_MOVE_*` stream carries.
+    if let Some(arc) = rec.jump_arc {
+        if rec.move_flags & MOVE_FLAG_FALLING != 0 && rec.move_flags & MOVE_FLAG_ON_TRANSPORT == 0 {
+            let t = now.saturating_duration_since(arc.t0).as_secs_f32().min(4.0);
+            wire.0[2] = arc.z0 + arc.vz * t - 0.5 * GRAVITY * t * t;
+        }
+    }
     // What the client shows is the display facing, not the raw wire one: the Bevy client writes
     // `Transform.rotation` from the goal-chain pump and keeps the wire yaw only as its fallback
     // goal (`benilla-app/src/net/motion/facing.rs`).
     (wire.0, rec.disp.as_ref().map(|d| d.cur).unwrap_or(wire.1))
+}
+
+/// The arc a relayed jump launches, anchored on the pose the packet carries and back-dated by
+/// its `fall_time` so a body first seen mid-air starts at the phase the wire says. `None` for a
+/// step-off (no upward launch) or a relay without the jump tail.
+fn start_jump_arc(jump: Option<&JumpInfo>, fall_time_ms: u32, pos: [f32; 3]) -> Option<JumpArc> {
+    let j = jump?;
+    // The wire's zspeed is down-positive; a step-off sends 0.
+    let vz = -j.zspeed;
+    if !(vz > 1.0) {
+        return None;
+    }
+    let t = (fall_time_ms as f32 / 1000.0).min(4.0);
+    Some(JumpArc {
+        t0: Instant::now() - Duration::from_secs_f32(t),
+        z0: pos[2] - (vz * t - 0.5 * GRAVITY * t * t),
+        vz,
+    })
 }
 
 /// `[0x8029d0]`, inclusive on the unfolded goal-minus-current delta: inside it the goal is taken
@@ -1517,6 +1582,9 @@ pub(crate) enum Cmd {
     GroupDisband,
     /// `CMSG_GROUP_SET_LEADER`: hand leadership to a roster member.
     GroupSetLeader(u64),
+    /// `CMSG_REQUEST_PARTY_MEMBER_STATS`: ask for a roster member whose object we do not hold
+    /// (`0x4e83f1`), the call that gives an out-of-range party frame its bars.
+    PartyMemberStatsRequest(u64),
     /// `CMSG_INSPECT`: inspect a player's public equipment view.
     Inspect(u64),
     FriendListRequest,
@@ -4631,6 +4699,14 @@ fn run_world(
                         sh.event(format!("error|group|{e}"));
                     }
                 }
+                Ok(Cmd::PartyMemberStatsRequest(guid)) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_REQUEST_PARTY_MEMBER_STATS,
+                        &benilla_protocol::messages::request_party_member_stats(guid),
+                    ) {
+                        sh.event(format!("error|group|{e}"));
+                    }
+                }
                 Ok(Cmd::Inspect(guid)) => {
                     if let Err(e) = session.send_body(
                         benilla_protocol::messages::opcode::CMSG_INSPECT,
@@ -5740,6 +5816,8 @@ fn apply_object(obj: &Object, sh: &Shared) {
                         facing: 0.0,
                         spline: None,
                         disp: None,
+                        move_flags: 0,
+                        jump_arc: None,
                     },
                 );
             }
@@ -5787,6 +5865,8 @@ fn apply_object(obj: &Object, sh: &Shared) {
                     facing,
                     spline: None,
                     disp: None,
+                    move_flags: 0,
+                    jump_arc: None,
                 },
             );
             if *object_type == ObjectType::Player {
@@ -5821,16 +5901,37 @@ fn refresh_player(sh: &Shared) {
     };
     let f = &rec.fields;
     let power_type = f.unit_power_type();
-    // The map id comes from the roster row (the world stream carries no map
-    // field); a manual `player_login` without a roster match stays 0.
-    let map = sh
-        .chars
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|c| c.guid == guid)
-        .map(|c| c.map)
-        .unwrap_or(0);
+    // The map id is the world stream's (`SMSG_LOGIN_VERIFY_WORLD`/`SMSG_NEW_WORLD`), the same id
+    // the reference's world-enter sync `0x4947ac` reads. The roster row mirrors the character's
+    // last logout, so it can name another map (34 here while the body stands in Azeroth); it is
+    // only the fallback for the gap before the first world packet.
+    let map = current_map_id().unwrap_or_else(|| {
+        sh.chars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|c| c.guid == guid)
+            .map(|c| c.map)
+            .unwrap_or(0)
+    });
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let roster = sh
+                .chars
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|c| c.guid == guid)
+                .map(|c| (c.map, c.zone, c.level));
+            eprintln!(
+                "diag: refresh_player map={} current_map_id={:?} roster={:?}",
+                map,
+                current_map_id(),
+                roster
+            );
+        });
+    }
     let mut p = BnNetPlayer {
         guid,
         map,
@@ -5944,12 +6045,20 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             channel,
             flags: _,
             members,
-        } => crate::net::push_social_event(SessionEvent::ChannelList {
-            channel: channel.clone(),
-            flags: 0,
-            members: members.clone(),
-        }),
+        } => {
+            // The chat frame's own line (`CHAT_MSG_CHANNEL_LIST`); the social model keeps the
+            // member rows for the channel UI.
+            crate::chat_vm::channel_list(channel, members);
+            crate::net::push_social_event(SessionEvent::ChannelList {
+                channel: channel.clone(),
+                flags: 0,
+                members: members.clone(),
+            })
+        }
         ServerPacket::ChannelNotify(notice) => {
+            // The chat line first, then the social model: a `YOU_JOINED` claims its slot before
+            // the line is stamped, a `YOU_LEFT` frees it after.
+            crate::chat_vm::channel_notice(notice);
             crate::net::push_social_event(SessionEvent::ChannelNotify {
                 notice: notice.notice,
                 channel: notice.channel.clone(),
@@ -6147,12 +6256,16 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         // `apply_self_move`, which runs after the teleports so a same-frame teleport wins.
         ServerPacket::PlayerMove {
             guid,
+            flags,
             position,
             orientation,
+            fall_time,
+            jump,
             ..
         } => {
             let pos = [position.x, position.y, position.z];
-            if *guid == sh.self_guid.load(Ordering::SeqCst) {
+            let is_self = *guid == sh.self_guid.load(Ordering::SeqCst);
+            if is_self {
                 *sh.self_teleport.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((pos, *orientation));
                 *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos, *orientation));
@@ -6162,6 +6275,35 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 rec.pos = pos;
                 rec.facing = *orientation;
                 rec.spline = None;
+                // A relayed player carries no `SMSG_MONSTER_MOVE`: its flags word is the gait
+                // the reference's picker (`0x5fd100`) plays, and its jump tail the take-off
+                // state the receiver extrapolates the arc with. Our own body is predicted
+                // locally (`player.rs`), so neither is recorded for it.
+                if !is_self {
+                    let was_falling = rec.move_flags & MOVE_FLAG_FALLING != 0;
+                    let now_falling = *flags & MOVE_FLAG_FALLING != 0;
+                    rec.move_flags = *flags;
+                    if now_falling && *flags & MOVE_FLAG_ON_TRANSPORT == 0 {
+                        if !was_falling {
+                            rec.jump_arc = start_jump_arc(jump.as_ref(), *fall_time, pos);
+                        } else if let Some(arc) = rec.jump_arc.as_mut() {
+                            // The pose stays authoritative: if the arc has drifted from it,
+                            // move the launch height (not the phase) back under the wire.
+                            let t = arc
+                                .t0
+                                .elapsed()
+                                .as_secs_f32()
+                                .min(4.0);
+                            let predicted =
+                                arc.z0 + arc.vz * t - 0.5 * GRAVITY * t * t;
+                            if (predicted - pos[2]).abs() > 1.5 {
+                                arc.z0 += pos[2] - predicted;
+                            }
+                        }
+                    } else {
+                        rec.jump_arc = None;
+                    }
+                }
             }
         }
         // The normal carrier past vmangos's 300-packet/10s threshold: a deflated
@@ -7160,7 +7302,23 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 *party = next;
             }
             let n = party.count;
+            let roster: Vec<u64> = party.members[..n as usize]
+                .iter()
+                .map(|m| m.guid)
+                .filter(|&guid| guid != 0)
+                .collect();
             drop(party);
+            // A member out of range has no object to read bars from: the reference asks the
+            // server for that member's stats on the roster's edge (`0x4e83f1`), which is what
+            // keeps an out-of-range party frame showing numbers instead of an empty bar.
+            {
+                let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
+                for guid in roster {
+                    if !units.contains_key(&guid) {
+                        let _ = send_cmd(Cmd::PartyMemberStatsRequest(guid));
+                    }
+                }
+            }
             // A new roster can open quest dialogs we could not see (`ui_party/net.rs`).
             sh.quest_epoch.fetch_add(1, Ordering::SeqCst);
             sh.event(format!("group|{n}"));
@@ -8321,6 +8479,10 @@ pub extern "C" fn bn_net_unit_sheath(guid: u64) -> u32 {
 /// (benilla-app/src/creature_anim/select.rs) over the unit's `UNIT_VIRTUAL_ITEM_INFO` main hand,
 /// or, for our own body, the worn `PLAYER_VISIBLE_ITEM` entry's template. 16 (AttackUnarmed) when
 /// no weapon template answers, which is the clip a bare fist plays.
+///
+/// Another player's main hand is its public worn entry too (`PLAYER_VISIBLE_ITEM_1_0`, the field
+/// the held weapon model is drawn from); reading only the virtual-item slots left every armed
+/// remote player swinging the unarmed clip.
 #[no_mangle]
 pub extern "C" fn bn_unit_swing_anim(guid: u64) -> u16 {
     let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
@@ -8328,13 +8490,23 @@ pub extern "C" fn bn_unit_swing_anim(guid: u64) -> u16 {
     if guid == sh.self_guid.load(Ordering::SeqCst) {
         return self_main_swing(sh);
     }
-    let (class, subclass) = {
+    let (worn, virtual_class) = {
         let units = sh.units.lock().unwrap_or_else(|e| e.into_inner());
-        units
-            .get(&guid)
-            .and_then(|r| r.fields.unit_virtual_item_info(0))
-            .map_or((0, 0), |(c, sc, _, _)| (u32::from(c), u32::from(sc)))
+        match units.get(&guid) {
+            Some(r) => (
+                r.fields.player_visible_item_entry(PLAYER_HELD_SLOTS[0]),
+                r.fields
+                    .unit_virtual_item_info(0)
+                    .map(|(c, sc, _, _)| (u32::from(c), u32::from(sc))),
+            ),
+            None => (None, None),
+        }
     };
+    let worn_class = worn.and_then(|entry| {
+        let templates = sh.item_templates.lock().unwrap_or_else(|e| e.into_inner());
+        templates.get(&entry).map(|t| (t.class, t.subclass))
+    });
+    let (class, subclass) = main_hand_class(worn_class, virtual_class);
     swing_anim_main(class, subclass)
 }
 
@@ -8460,7 +8632,21 @@ fn spline_gait(rec: &UnitRec) -> u32 {
                 4
             }
         }
-        _ => 0,
+        // A free player moves by `MSG_MOVE_*`, never a server spline: its relayed flags word is
+        // the same gait decision (`0x5fd100`'s `[9e8] & 0xf` gate, then Walk vs Run). Creatures
+        // have no relay, so this arm answers 0 for them, as a finished spline does.
+        _ => {
+            let f = rec.move_flags;
+            if f & MOVE_FLAG_ANY_MOVE != 0 {
+                if f & MOVE_FLAG_WALK_MODE != 0 {
+                    4
+                } else {
+                    5
+                }
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -8746,7 +8932,27 @@ fn unit_row(guid: u64, rec: &UnitRec) -> BnNetUnit {
         anim: {
             let gait = spline_gait(rec);
             let flags = f.unit_flags();
-            if gait == 0 && flags & UNIT_FLAG_LOOTING != 0 && flags & UNIT_FLAG_LOOT_SUPPRESS == 0 {
+            let mf = rec.move_flags;
+            if mf & MOVE_FLAG_FALLING != 0 {
+                // The reference's Special picker (`0x5fd8e8`): Fall (40) once FALLINGFAR
+                // latches, else JumpStart (37) then the Jump hang (38) for a launched jump; a
+                // step-off keeps its gait. Our own body's jump is the local mover's.
+                if mf & MOVE_FLAG_FALLING_FAR != 0 {
+                    40
+                } else if let Some(arc) = rec.jump_arc {
+                    let ms = arc.t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                    if ms < JUMP_START_CLIP_MS {
+                        37
+                    } else {
+                        38
+                    }
+                } else {
+                    gait
+                }
+            } else if gait == 0
+                && flags & UNIT_FLAG_LOOTING != 0
+                && flags & UNIT_FLAG_LOOT_SUPPRESS == 0
+            {
                 50
             } else {
                 gait

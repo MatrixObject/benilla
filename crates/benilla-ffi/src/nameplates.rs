@@ -71,6 +71,18 @@ const SKULL_SIZE: f32 = 0.01;
 const RAID_ICON_SIZE: f32 = 0.02;
 /// `[0x80abfc]`.
 const PLATE_LIFT: f32 = 2.0 / 3.0;
+
+thread_local! {
+    /// The host paints every overhead name as its own world-space card, so the stock
+    /// `WorldFrame` plate/name widgets retire (the WotLK DLL's `bn_host_nameplates`).
+    static HOST_PAINTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// FFI: 1 = the host draws the overhead names; the stock plates retire.
+#[no_mangle]
+pub extern "C" fn bn_host_nameplates(on: u32) {
+    HOST_PAINTS.with(|c| c.set(on != 0));
+}
 /// 20 yd, hardcoded in the reference.
 const MAX_DIST_SQ: f32 = 20.0 * 20.0;
 /// Deviation: the reference dims non-target plates to `0x7F`; raised because that fades them too
@@ -357,6 +369,40 @@ fn plate_rank(factions: Option<&FactionCatalog>, target: &ObjectFields, own: &Ob
         .map_or(Reaction::Neutral, |(t, p)| t.reaction_toward(&p)) as u8
 }
 
+/// The overhead name's colour for `guid`, the reference's name-only target tint (`0x7cbaa0`):
+/// the reaction rank (hostile red, neutral yellow, friendly green), a player blue. The host's
+/// 3D name card uses it in place of the stock 2D name the 1.12 UI draws. 0 = unknown unit.
+pub(crate) fn name_colour(world: *mut BnWorld, guid: u64, out: *mut f32) -> u32 {
+    if world.is_null() || out.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller hands over the handle it holds on this thread.
+    let world = unsafe { &mut *world };
+    let Some(own) = net::ui_self_fields() else {
+        return 0;
+    };
+    let Some(unit) = net::ui_unit(guid) else {
+        return 0;
+    };
+    if unit.kind != 3 && unit.kind != 4 {
+        return 0;
+    }
+    let cats = factions(world);
+    let tint = plate_tint(plate_rank(cats.as_deref(), &unit.fields, &own), unit.kind == 4);
+    unsafe {
+        *out.add(0) = tint[0];
+        *out.add(1) = tint[1];
+        *out.add(2) = tint[2];
+    }
+    1
+}
+
+/// FFI: the overhead name colour the host's 3D card paints (see [`name_colour`]).
+#[no_mangle]
+pub extern "C" fn bn_net_unit_reaction(world: *mut BnWorld, guid: u64, out: *mut f32) -> u32 {
+    name_colour(world, guid, out)
+}
+
 /// One unit that cleared its lane's gate, in the order the seat needs it.
 struct Cand {
     /// Squared distance from the seat sort point (`0x608870`), which orders the seating.
@@ -375,6 +421,13 @@ struct Cand {
 
 /// Every UI tick: gate the units, seat each plate, and hand the result to the widget layer.
 pub(crate) fn drive(world: *mut BnWorld, script: &mut UiScript) {
+    // The host owns the overhead names (its 3D cards): retire the stock plate/name widgets,
+    // which the 1.12 build cannot dedupe (there is no `bn_nameplate_guids` export), so the
+    // player would otherwise see both names over the same head.
+    if HOST_PAINTS.with(|c| c.get()) {
+        script.retire_nameplates();
+        return;
+    }
     // SAFETY: the caller hands over the handle it holds on this thread, and the game thread owns
     // both the VM and the world it reads.
     let Some(world) = (!world.is_null()).then(|| unsafe { &mut *world }) else {

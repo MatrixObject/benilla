@@ -4743,6 +4743,47 @@ fn wmo_doodad_at(w: &BnWorld, i: u32) -> Option<&WmoDoodadInst> {
     w.wmo_doodads.get(i.checked_sub(mddf_n)? as usize)
 }
 
+/// Model-space origin of merged doodad `i` in raw WoW world coords: 1 = MDDF prop,
+/// 2 = WMO-internal doodad (index past the tile's MDDF list), 0 = no such doodad.
+/// The host uses it to drop a server Game Object that duplicates a prop the tile already
+/// draws (`bn_doodad_model_path` matches and the positions coincide); the native client's
+/// world database and WMO both carry those props, but only one copy must render.
+#[no_mangle]
+pub extern "C" fn bn_doodad_world_pos(world: *const BnWorld, i: u32, out: *mut f32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
+    if world.is_null() || out.is_null() {
+        return 0;
+    }
+    // SAFETY: caller owns a valid const handle and a writable `out`.
+    let w = unsafe { &*world };
+    if let Some(d) = w.tile.as_ref().and_then(|t| t.doodads.get(i as usize)) {
+        let p = d.position;
+        unsafe {
+            *out.add(0) = p[0];
+            *out.add(1) = p[1];
+            *out.add(2) = p[2];
+        }
+        return 1;
+    }
+    if let Some(d) = wmo_doodad_at(w, i) {
+        let p = d.position;
+        unsafe {
+            *out.add(0) = p[0];
+            *out.add(1) = p[1];
+            *out.add(2) = p[2];
+        }
+        return 2;
+    }
+    0
+}
+
+/// Emit the tail/streak quad of `head_tail` emitters (on = 1, the reference's behaviour).
+/// A billboard-only host passes 0: the streak cell drawn as a square is a large sheet.
+#[no_mangle]
+pub extern "C" fn bn_model_particle_tail(on: u32) {
+    crate::model_particles::set_tail_quads(on != 0);
+}
+
 /// Interior light of WMO-internal doodad `i`: 1 and the MODD `+0x24` colour
 /// packed RGBA in `*out` when an interior group owns it, 0 otherwise. The
 /// host draws those props unlit with `tex × colour`, the reference's base

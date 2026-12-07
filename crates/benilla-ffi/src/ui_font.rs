@@ -102,7 +102,7 @@ pub(crate) fn strip_escapes(s: &str) -> String {
                     i = (i + 2).min(ch.len());
                     continue;
                 }
-                'H' | 'h' => {
+                'H' => {
                     // "|H...|h" hyper/battle-net link: drop the tag around the
                     // label; the label itself stays visible.
                     i += 2;
@@ -110,6 +110,13 @@ pub(crate) fn strip_escapes(s: &str) -> String {
                         i += 1;
                     }
                     i = (i + 2).min(ch.len());
+                    continue;
+                }
+                'h' => {
+                    // The link's closing tag ("|h[text]|h"): no payload, so only
+                    // the two bytes go. Scanning forward for another "|h" here
+                    // swallowed everything after the name in chat lines.
+                    i += 2;
                     continue;
                 }
                 _ => {}
@@ -950,5 +957,15 @@ mod tests {
         let text = "登录登录登录登录登录登录";
         let bmp = rasterize_wrapped(&chain, FACE, 30.0, 2, text, 60.0, 0.0).expect("raster");
         assert!(bmp.ph > 30.0 * 3.0, "{} rows expected", bmp.ph / 30.0);
+    }
+
+    /// A player-name hyperlink keeps the name and everything after it: the
+    /// closing "|h" is a marker, not the start of another link.
+    #[test]
+    fn a_hyperlink_keeps_the_text_after_the_name() {
+        assert_eq!(
+            super::strip_escapes("|Hplayer:Luna|h[Luna]|h说： hello"),
+            "[Luna]说： hello"
+        );
     }
 }

@@ -8,10 +8,260 @@
 //! `<AFK>`/`<DND>`/`<GM>` tag token and the same language-name table. The combat log never arrives
 //! as wire chat in 1.12, so an unmapped type byte is dropped, exactly as the app's router does.
 
-use benilla_protocol::messages::{chat_tag, ChatMessage};
+use std::sync::{Mutex, OnceLock};
+
+use benilla_protocol::messages::{
+    channel_notice as notice_byte, chat_tag, ChannelNoticeTail, ChannelNotify, ChatMessage,
+};
 use benilla_ui::script::ScriptValue;
 
 use crate::net;
+
+/// One `CHAT_MSG_*` fire's `arg1..arg10`, in the reference order and types
+/// (`"%s%s%s%s%s%s%d%d%s%d"`): ten values, never nil, because `ChatFrame_OnEvent` compares
+/// `arg7 > 0` bare. arg1 body/notice token, arg2 speaker, arg3 language, arg4 channel display
+/// ("N. Name"), arg5 second name, arg6 `AFK`/`DND`/`GM`, arg7 zone ChannelID, arg8 local channel
+/// number, arg9 channel name without its number.
+#[allow(clippy::too_many_arguments)]
+fn ten_args(
+    arg1: String,
+    arg2: String,
+    arg3: String,
+    arg4: String,
+    arg5: String,
+    arg6: String,
+    arg7: u32,
+    arg8: u32,
+    arg9: String,
+) -> Vec<ScriptValue> {
+    vec![
+        ScriptValue::Str(arg1),
+        ScriptValue::Str(arg2),
+        ScriptValue::Str(arg3),
+        ScriptValue::Str(arg4),
+        ScriptValue::Str(arg5),
+        ScriptValue::Str(arg6),
+        ScriptValue::Int(i64::from(arg7)),
+        ScriptValue::Int(i64::from(arg8)),
+        ScriptValue::Str(arg9),
+        ScriptValue::Int(0),
+    ]
+}
+
+/// A plain `CHAT_MSG_SYSTEM` line (the `/chatlist` answer, a channel command's refusal): the
+/// stock `ChatFrame_OnEvent` prints arg1 verbatim, but it still reads the other nine.
+pub(crate) fn push_system_line(text: String) {
+    net::push_chat_event(
+        "CHAT_MSG_SYSTEM",
+        ten_args(
+            text,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            0,
+            String::new(),
+        ),
+    );
+}
+
+/// Our local channel slots, claimed in `YOU_JOINED` order (the reference's `ChannelState`): the
+/// local number behind `"N. "` and `ChatTypeInfo["CHANNEL"..arg8]`. A freed slot stays a hole so
+/// the other channels keep their numbers.
+fn channel_slots() -> &'static Mutex<[Option<String>; 10]> {
+    static SLOTS: OnceLock<Mutex<[Option<String>; 10]>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(std::array::from_fn(|_| None)))
+}
+
+fn channel_number(name: &str) -> Option<u32> {
+    let slots = channel_slots().lock().unwrap_or_else(|e| e.into_inner());
+    slots
+        .iter()
+        .position(|slot| slot.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .map(|i| i as u32 + 1)
+}
+
+/// Claim the first free slot for `name`; `0` when all ten are taken (the reference's
+/// `ERR_TOO_MANY_CHAT_CHANNELS` still lets the join send, and the line then prints unstamped).
+fn claim_channel(name: &str) -> u32 {
+    let mut slots = channel_slots().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = slots
+        .iter()
+        .position(|slot| slot.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    {
+        return i as u32 + 1;
+    }
+    match slots.iter().position(Option::is_none) {
+        Some(i) => {
+            slots[i] = Some(name.to_string());
+            i as u32 + 1
+        }
+        None => 0,
+    }
+}
+
+fn free_channel(name: &str) {
+    let mut slots = channel_slots().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = slots
+        .iter()
+        .position(|slot| slot.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    {
+        slots[i] = None;
+    }
+}
+
+/// `arg4`/`arg8` for a channel name: `("N. Name", N)` when we hold a slot, else the name alone
+/// (`ChannelState::stamp_channel`, `0x49aa48`). arg7 stays 0: that ChannelID comes from
+/// `ChatChannels.dbc`, which a custom channel also sends 0 for, and `ChatFrame` accepts it.
+fn stamp_channel(name: &str) -> (String, u32) {
+    match channel_number(name) {
+        Some(n) => (format!("{n}. {name}"), n),
+        None => (name.to_string(), 0),
+    }
+}
+
+fn unit_name(guid: u64) -> String {
+    if guid == 0 {
+        return String::new();
+    }
+    net::ui_names()
+        .get(&guid)
+        .cloned()
+        .or_else(|| net::ui_roster_name(guid))
+        .unwrap_or_default()
+}
+
+/// The `CHAT_MSG_*` event a notice byte becomes (the reference's `0x49c60c` jump table): member
+/// joins/leaves are `CHANNEL_JOIN`/`LEAVE`, our own and the moderation answers are
+/// `CHANNEL_NOTICE(_USER)`, `MODE_CHANGE` prints nothing.
+fn notice_kind(byte: u8) -> Option<&'static str> {
+    use notice_byte as n;
+    Some(match byte {
+        n::JOINED => "CHAT_MSG_CHANNEL_JOIN",
+        n::LEFT => "CHAT_MSG_CHANNEL_LEAVE",
+        n::MODE_CHANGE => return None,
+        n::YOU_JOINED | n::YOU_LEFT | n::WRONG_PASSWORD | n::NOT_MEMBER | n::NOT_MODERATOR
+        | n::NOT_OWNER | n::MUTED | n::BANNED | n::THROTTLED => "CHAT_MSG_CHANNEL_NOTICE",
+        n::PASSWORD_CHANGED | n::OWNER_CHANGED | n::PLAYER_NOT_FOUND | n::CHANNEL_OWNER
+        | n::ANNOUNCEMENTS_ON | n::ANNOUNCEMENTS_OFF | n::MODERATION_ON | n::MODERATION_OFF
+        | n::PLAYER_KICKED | n::PLAYER_BANNED | n::PLAYER_UNBANNED | n::PLAYER_NOT_BANNED
+        | n::PLAYER_ALREADY_MEMBER | n::INVITE | n::INVITE_WRONG_FACTION | n::WRONG_FACTION
+        | n::INVALID_NAME | n::NOT_MODERATED | n::PLAYER_INVITED | n::PLAYER_INVITE_BANNED => {
+            "CHAT_MSG_CHANNEL_NOTICE_USER"
+        }
+        _ => "CHAT_MSG_SYSTEM",
+    })
+}
+
+/// The `arg1` token of a notice, read as `CHAT_<token>_NOTICE` by `ChatFrame_OnEvent`
+/// (`GlobalStrings.lua:494-745`).
+fn notice_token(byte: u8) -> Option<&'static str> {
+    use notice_byte as n;
+    Some(match byte {
+        n::YOU_JOINED => "YOU_JOINED",
+        n::YOU_LEFT => "YOU_LEFT",
+        n::WRONG_PASSWORD => "WRONG_PASSWORD",
+        n::NOT_MEMBER => "NOT_MEMBER",
+        n::NOT_MODERATOR => "NOT_MODERATOR",
+        n::PASSWORD_CHANGED => "PASSWORD_CHANGED",
+        n::OWNER_CHANGED => "OWNER_CHANGED",
+        n::PLAYER_NOT_FOUND => "PLAYER_NOT_FOUND",
+        n::NOT_OWNER => "NOT_OWNER",
+        n::CHANNEL_OWNER => "CHANNEL_OWNER",
+        n::ANNOUNCEMENTS_ON => "ANNOUNCEMENTS_ON",
+        n::ANNOUNCEMENTS_OFF => "ANNOUNCEMENTS_OFF",
+        n::MODERATION_ON => "MODERATION_ON",
+        n::MODERATION_OFF => "MODERATION_OFF",
+        n::MUTED => "MUTED",
+        n::PLAYER_KICKED => "PLAYER_KICKED",
+        n::BANNED => "BANNED",
+        n::PLAYER_BANNED => "PLAYER_BANNED",
+        n::PLAYER_UNBANNED => "PLAYER_UNBANNED",
+        n::PLAYER_NOT_BANNED => "PLAYER_NOT_BANNED",
+        n::PLAYER_ALREADY_MEMBER => "PLAYER_ALREADY_MEMBER",
+        n::INVITE => "INVITE",
+        n::INVITE_WRONG_FACTION => "INVITE_WRONG_FACTION",
+        n::WRONG_FACTION => "WRONG_FACTION",
+        n::INVALID_NAME => "INVALID_NAME",
+        n::NOT_MODERATED => "NOT_MODERATED",
+        n::PLAYER_INVITED => "PLAYER_INVITED",
+        n::PLAYER_INVITE_BANNED => "PLAYER_INVITE_BANNED",
+        n::THROTTLED => "THROTTLED",
+        _ => return None,
+    })
+}
+
+/// One `SMSG_CHANNEL_NOTIFY` as the chat frame's line. Runs on the network thread; the slot is
+/// claimed before a `YOU_JOINED` line and freed after a `YOU_LEFT` line, so the leave line keeps
+/// its number and colour.
+pub(crate) fn channel_notice(ev: &ChannelNotify) {
+    use notice_byte as n;
+    let byte = ev.notice;
+    if byte == n::YOU_JOINED {
+        claim_channel(&ev.channel);
+    }
+    let Some(event) = notice_kind(byte) else {
+        return;
+    };
+    let (a, b) = match &ev.tail {
+        ChannelNoticeTail::Guid(g) | ChannelNoticeTail::Actor(g) => (unit_name(*g), String::new()),
+        ChannelNoticeTail::Actors { target, source } => (unit_name(*target), unit_name(*source)),
+        ChannelNoticeTail::Name(name) => (name.clone(), String::new()),
+        ChannelNoticeTail::YouJoined { .. }
+        | ChannelNoticeTail::Empty
+        | ChannelNoticeTail::ModeChange { .. } => (String::new(), String::new()),
+    };
+    let (display, number) = stamp_channel(&ev.channel);
+    let arg1 = if event == "CHAT_MSG_CHANNEL_NOTICE" || event == "CHAT_MSG_CHANNEL_NOTICE_USER" {
+        notice_token(byte).unwrap_or_default().to_string()
+    } else {
+        String::new()
+    };
+    net::push_chat_event(
+        event,
+        ten_args(
+            arg1,
+            a,
+            String::new(),
+            display,
+            b,
+            String::new(),
+            0,
+            number,
+            ev.channel.clone(),
+        ),
+    );
+    if byte == n::YOU_LEFT {
+        free_channel(&ev.channel);
+    }
+}
+
+/// One `SMSG_CHANNEL_LIST` as `CHAT_MSG_CHANNEL_LIST`: arg1 is the member list, arg4 the stamped
+/// channel, and the stock frame composes `CHAT_CHANNEL_LIST_GET` around them.
+pub(crate) fn channel_list(channel: &str, members: &[(u64, u8)]) {
+    let names: Vec<String> = members
+        .iter()
+        .map(|(guid, _)| unit_name(*guid))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let (display, number) = stamp_channel(channel);
+    net::push_chat_event(
+        "CHAT_MSG_CHANNEL_LIST",
+        ten_args(
+            names.join(", "),
+            String::new(),
+            String::new(),
+            display,
+            String::new(),
+            String::new(),
+            0,
+            number,
+            channel.to_string(),
+        ),
+    );
+}
 
 pub(crate) struct PendingTextEmote {
     pub(crate) performer: u64,
@@ -60,7 +310,17 @@ pub(crate) fn flush_text_emotes() {
         };
         net::push_chat_event(
             "CHAT_MSG_TEXT_EMOTE",
-            vec![ScriptValue::Str(text), ScriptValue::Str(performer_name)],
+            ten_args(
+                text,
+                performer_name,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                0,
+                0,
+                String::new(),
+            ),
         );
     }
     net::requeue_text_emotes(still);
@@ -166,6 +426,16 @@ pub(crate) fn enqueue(msg: &ChatMessage) {
         String::new()
     };
     let channel = msg.channel.clone().unwrap_or_default();
+    // A channel line is stamped from our slot record: arg4 "N. Name" and arg8 the number are one
+    // record (`0x49aa48`), and without them `ChatTypeInfo["CHANNEL"..arg8]` has no row and the
+    // stock frame drops the line.
+    let (channel, channel_number) = if msg.chat_type == benilla_protocol::messages::CHAT_MSG_CHANNEL
+    {
+        stamp_channel(&channel)
+    } else {
+        (channel, 0)
+    };
+    let channel_base = msg.channel.clone().unwrap_or_default();
     // The wire gate (`0x49d5e4-0x49d606`): only the monster and battleground-system types get the
     // `$` expander, over the addressee or, with none, the sender. Player chat is verbatim.
     let text = if benilla_protocol::messages::MACRO_EXPANDED_TYPES.contains(&msg.chat_type) {
@@ -178,17 +448,18 @@ pub(crate) fn enqueue(msg: &ChatMessage) {
     } else {
         msg.text.clone()
     };
-    let args = vec![
-        ScriptValue::Str(text),
-        ScriptValue::Str(sender),
-        ScriptValue::Str(language_name(msg.language).to_string()),
-        ScriptValue::Str(channel.clone()),
-        ScriptValue::Str(target),
-        ScriptValue::Str(flag_of_tag(msg.chat_tag).to_string()),
-        ScriptValue::Int(0),
-        ScriptValue::Int(0),
-        ScriptValue::Str(channel),
-        ScriptValue::Int(0),
-    ];
-    net::push_chat_event(name, args);
+    net::push_chat_event(
+        name,
+        ten_args(
+            text,
+            sender,
+            language_name(msg.language).to_string(),
+            channel,
+            target,
+            flag_of_tag(msg.chat_tag).to_string(),
+            0,
+            channel_number,
+            channel_base,
+        ),
+    );
 }

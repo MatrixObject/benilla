@@ -629,6 +629,15 @@ pub(crate) fn sync(script: &mut UiScript) {
         }
         let top_zone = map.top_zone;
         let player_sel = resolve_player_selection(&map.data, player.map, top_zone);
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                eprintln!(
+                    "diag: worldmap player.map={} top_zone={:?} sel={:?}",
+                    player.map, top_zone, player_sel
+                );
+            });
+        }
 
         // `GetWorldLocMapPosition` and the setter's landmark pass project synchronously with the
         // engine's own selection, so the engine holds the projection over its own copy of the

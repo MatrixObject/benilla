@@ -14,7 +14,23 @@
 
 use std::collections::HashMap;
 use std::ffi::c_char;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// A host that draws billboards only cannot draw a tail streak: the tail quad's cell is the
+/// streak texture (often a long horizontal flame), so a plain square of it reads as a large
+/// translucent sheet. The 1.12 host keeps `bn.ParticleTail` 0 and switches the tail quads off
+/// here; a streaking host sets `bn_model_particle_tail(1)`. Default on = the old behaviour.
+static TAIL_QUADS: AtomicBool = AtomicBool::new(true);
+
+/// `on` = emit the extra tail quad for `head_tail == 2` (and the tail-only `head_tail == 1`).
+pub fn set_tail_quads(on: bool) {
+    TAIL_QUADS.store(on, Ordering::Relaxed);
+}
+
+fn tail_quads() -> bool {
+    TAIL_QUADS.load(Ordering::Relaxed)
+}
 
 use benilla_formats::{parse_m2_particle_emitters, ParamsNow, ParticleEmitterDef, ParticleShape};
 
@@ -42,6 +58,10 @@ pub struct BnParticleQuad {
     pub spin: f32,
     /// (texture x raw blend) group index; see bn_model_particle_group.
     pub group: u32,
+    /// File flag 0x1000: the head quad lies flat in the emitter's model XY plane, spinning
+    /// about its normal, instead of facing the camera (a fish pool's swirl). Kept in lockstep
+    /// with the host's BnParticleQuad and the 3.3.5 build, which share this ABI.
+    pub flat: u32,
     /// The tail streak's offset from the centre, in the same model-space UE axes and units as
     /// `x/y/z`. All zero draws the camera-facing square; a tail emitter (`head_tail` 1 or 2)
     /// writes the streak `|velocity| * tail_time` long behind the particle's motion (`0x7b3041`).
@@ -540,8 +560,15 @@ pub extern "C" fn bn_model_particles(
         };
         // A tail emitter writes a second quad (`CParticleEmitter2::WriteQuads`, flag 0x8): the
         // streak behind the particle, `|velocity| * tail_time` long. `both` writes the square and
-        // the streak, four vertices each (`m_vertsPerParticle` is 4 per head or tail).
-        let nquads = if def.head_tail == 2 { 2 } else { 1 };
+        // the streak, four vertices each (`m_vertsPerParticle` is 4 per head or tail). A host
+        // that cannot streak gets no tail quads at all (see `TAIL_QUADS`).
+        let emit_tail = tail_quads();
+        let nquads = match def.head_tail {
+            2 if emit_tail => 2,
+            1 if emit_tail => 1,
+            1 => 0,
+            _ => 1,
+        };
         for k in 0..count {
             let cycles = time_s / life + k as f32 / count as f32;
             let epoch = cycles.floor() as u32;
@@ -650,6 +677,7 @@ pub extern "C" fn bn_model_particles(
                 v1: v1c,
                 spin,
                 group,
+                flat: u32::from(def.xy_quad()),
                 tx: 0.0,
                 ty: 0.0,
                 tz: 0.0,
@@ -660,7 +688,7 @@ pub extern "C" fn bn_model_particles(
                     *out.add(written as usize) = quad;
                     written += 1;
                 }
-                if def.head_tail != 0 {
+                if def.head_tail != 0 && emit_tail {
                     *out.add(written as usize) = BnParticleQuad {
                         u0: tu0,
                         v0: tv0c,

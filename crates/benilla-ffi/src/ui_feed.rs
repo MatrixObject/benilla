@@ -380,7 +380,10 @@ struct Feed {
     /// The vendor last pushed: its guid plus each listed row's `(entry, price,
     /// remaining stock, per-buy count, template display id)`.
     merchant_key: Option<(u64, Vec<(u32, u32, u32, u32, u32)>)>,
-    party_key: Option<Vec<(u64, String)>>,
+    /// The group last pushed: its type plus each row's `(guid, name, online, dead, leader)`. The
+    /// leader bit is in the key because a leadership hand-over inside the same roster changes
+    /// nothing else, and `PARTY_LEADER_CHANGED` must still fire and re-seat the crowns.
+    party_key: Option<(u32, Vec<(u64, String, u32, u32, u32)>)>,
     /// The questgiver greeting last pushed, so an unchanged list costs no Lua and a
     /// re-open fires `QUEST_GREETING` once. `None` while a detail/progress/reward
     /// panel is live: the host pushes those, and this pass owns only the list.
@@ -1286,6 +1289,48 @@ fn fire(script: &mut UiScript, event: &str, args: Vec<ScriptValue>) {
     script.fire_event(event, args);
 }
 
+/// `ChatFrame1`'s line count, or -1 when the frame is not up yet.
+fn chat_lines(script: &UiScript) -> i64 {
+    script
+        .eval::<i64>(
+            "return (ChatFrame1 and ChatFrame1.GetNumMessages and ChatFrame1:GetNumMessages()) or -1",
+        )
+        .unwrap_or(-2)
+}
+
+/// Print one wire chat line the stock handler dropped, through the same `AddMessage` it calls.
+fn add_chat_line(script: &UiScript, kind: &str, text: &str) {
+    let lua = script.lua();
+    let chunk = "local text, kind = ... \
+                 if not ChatFrame1 then return false end \
+                 local info = ChatTypeInfo and ChatTypeInfo[kind] \
+                 if info then \
+                     ChatFrame1:AddMessage(text, info.r, info.g, info.b, info.id) \
+                 else \
+                     ChatFrame1:AddMessage(text) \
+                 end \
+                 return true";
+    if let Ok(f) = lua.load(chunk).into_function() {
+        let _ = f.call::<bool>((text.to_string(), kind.to_string()));
+    }
+}
+
+/// Temporary chat trace: stderr does not reach the host log, so append to Saved\\bnchat.log.
+fn chat_debug(line: &str) {
+    use std::io::Write;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f32())
+        .unwrap_or(0.0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(r"D:\Unreal Projects\nezha\Saved\bnchat.log")
+    {
+        let _ = writeln!(f, "{at:.3} {line}");
+    }
+}
+
 /// One label off the player's own language pack: the `GlobalStrings` global FrameXML reads its
 /// text through (`TEXT(BACKPACK_TOOLTIP)` for the bag window), `None` when the chain's Lua has no
 /// such row. A middle-layer label is English in a Chinese install unless it comes from here.
@@ -1570,6 +1615,46 @@ impl Feed {
             ))
         };
 
+        // A roster member we hold no object for still exists: the stock party frame draws the
+        // name and bars off the roster row (the reference's out-of-range fallback). Without a
+        // snapshot the token resolved to a guid but `UnitExists("partyN")` was nil, so a member
+        // who left view (or was never streamed) made the frame hide entirely.
+        let mut party_fallback: [Option<UnitState>; 4] = Default::default();
+        for (i, fallback) in party_fallback.iter_mut().enumerate() {
+            let m = &party.members[i];
+            if m.guid == 0 || party.in_group == 0 || net::ui_unit(m.guid).is_some() {
+                continue;
+            }
+            let name = cstr(&m.name);
+            // The reference's record seats a new member at 1/1 (`0x4e83d0`): a full bar, not an
+            // empty one, until the stats answer lands.
+            let (health, max_health) = if m.online != 0 && m.max_health == 0 {
+                (1, 1)
+            } else {
+                (m.health, m.max_health)
+            };
+            let (power, max_power) = if m.online != 0 && m.max_power == 0 {
+                (1, 1)
+            } else {
+                (m.power, m.max_power)
+            };
+            *fallback = Some(UnitState {
+                exists: true,
+                has_object: false,
+                name: (!name.is_empty()).then_some(name),
+                health,
+                max_health,
+                power,
+                max_power,
+                power_type: m.power_type as u8,
+                level: m.level,
+                dead: m.dead != 0,
+                is_player: true,
+                player_controlled: true,
+                ..Default::default()
+            });
+        }
+
         // The token aliases the stock frames read.
         let tokens: [(&'static str, u64); 7] = [
             ("player", self_guid),
@@ -1584,14 +1669,21 @@ impl Feed {
             ("npc", npc_token),
         ];
         for (token, guid) in tokens {
-            self.push_unit(script, token, make(guid));
+            let slot = match token {
+                "party1" => Some(0),
+                "party2" => Some(1),
+                _ => None,
+            };
+            let state = make(guid).or_else(|| slot.and_then(|i| party_fallback[i].clone()));
+            self.push_unit(script, token, state);
         }
         for i in 2..4 {
             let (token, guid) = match i {
                 2 => ("party3", party_guids[2]),
                 _ => ("party4", party_guids[3]),
             };
-            self.push_unit(script, token, make(guid));
+            let state = make(guid).or_else(|| party_fallback[i].clone());
+            self.push_unit(script, token, state);
         }
 
         // The client signals `PLAYER_TARGET_CHANGED` from `SetSelection` (`0x4b7b02`); here the
@@ -2576,11 +2668,18 @@ impl Feed {
                 guid: m.guid,
             })
             .collect();
-        let key: Vec<(u64, String)> = members.iter().map(|m| (m.guid, m.name.clone())).collect();
+        let key: (u32, Vec<(u64, String, u32, u32, u32)>) = (
+            party.group_type,
+            members
+                .iter()
+                .zip(party.members.iter())
+                .map(|(m, r)| (m.guid, m.name.clone(), r.online, r.dead, r.leader))
+                .collect(),
+        );
         if self.party_key.as_ref() == Some(&key) {
             return;
         }
-        let was_grouped = self.party_key.as_ref().is_some_and(|k| !k.is_empty());
+        let was_grouped = self.party_key.as_ref().is_some_and(|k| !k.1.is_empty());
         let leader = party
             .members
             .iter()
@@ -2984,7 +3083,31 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     // `ChatFrame_OnEvent` composes and prints them.
     crate::chat_vm::flush_text_emotes();
     for (event, args) in net::take_chat_events() {
+        // Temporary: proves the event reached the VM (the frame may still drop it).
+        chat_debug(&format!("fire {event} args={}", args.len()));
+        let before = chat_lines(script);
+        let text = match args.first() {
+            Some(ScriptValue::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let kind = event.strip_prefix("CHAT_MSG_").unwrap_or("").to_string();
         script.fire_event(&event, args);
+        let after = chat_lines(script);
+        // Temporary: the ring's last line tells the host-render diagnosis apart from a VM-side
+        // compose. `message_line_rows` is the same call the host paints from.
+        let last = script
+            .message_line_rows("ChatFrame1")
+            .last()
+            .map(|r| r.text.clone())
+            .unwrap_or_default();
+        chat_debug(&format!("after {event}: {before}->{after} last={last:?}"));
+        // The stock handler drops a line whose group the frame never registered (or one whose
+        // handler raised); print it through the same `AddMessage` the handler would call, so the
+        // wire line is never silently lost.
+        if after <= before && !text.is_empty() && !kind.is_empty() {
+            chat_debug(&format!("fallback add {kind}: {text}"));
+            add_chat_line(script, &kind, &text);
+        }
     }
     // A refused equip/use the wire carried: the reference's `DisplayError` line (`0x496720`),
     // whose text is the player's own `GlobalStrings` row for the reason.
@@ -3723,7 +3846,7 @@ pub(crate) fn intents(script: &mut UiScript) {
             } else {
                 format!("Channels: {}", roster.join(", "))
             };
-            net::push_chat_event("CHAT_MSG_SYSTEM", vec![ScriptValue::Str(text)]);
+            crate::chat_vm::push_system_line(text);
             continue;
         }
         let _ = net::send_cmd(Cmd::Channel(command));
