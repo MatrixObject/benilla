@@ -1634,6 +1634,138 @@ fn chat_debug(line: &str) {
     }
 }
 
+/// The open readable's page chain: the object being read, the pages walked (oldest first) and
+/// which page the window was last told, so a turn re-fires `ITEM_TEXT_READY`.
+#[derive(Clone)]
+struct PageReader {
+    guid: u64,
+    visited: Vec<u32>,
+    begun: bool,
+    shown: Option<u32>,
+}
+
+thread_local! {
+    static PAGE_READER: RefCell<Option<PageReader>> = const { RefCell::new(None) };
+}
+
+/// Close the reader in the VM, if one is open. True when a window was told to close.
+fn close_page_reader(script: &mut UiScript) -> bool {
+    let had = PAGE_READER.with(|r| r.borrow_mut().take().is_some());
+    if had {
+        script.set_item_text(None);
+        fire(script, "ITEM_TEXT_CLOSED", Vec::new());
+    }
+    had
+}
+
+/// Drive the stock `ItemTextFrame` for a readable GameObject (`GAMEOBJECT_TYPE_TEXT`): the
+/// right-click opens it locally from the template's `data[0]`, the page body arrives through
+/// `CMSG_PAGE_TEXT_QUERY`, and the stock page buttons walk the chain. Returns whether the window
+/// changed, so the host repaints.
+fn sync_item_text(script: &mut UiScript) -> bool {
+    use benilla_ui::script::ItemTextState;
+
+    let mut changed = false;
+    // The window's own close button / Escape, as `CloseItemText()` reports it.
+    if script.take_item_text_close() {
+        changed |= close_page_reader(script);
+    }
+    // A readable object was clicked (right-click on a plaque).
+    if let Some(guid) = net::take_go_read() {
+        let same = PAGE_READER.with(|r| r.borrow().as_ref().is_some_and(|p| p.guid == guid));
+        changed |= close_page_reader(script);
+        if !same {
+            PAGE_READER.with(|r| {
+                *r.borrow_mut() = Some(PageReader {
+                    guid,
+                    visited: Vec::new(),
+                    begun: false,
+                    shown: None,
+                });
+            });
+        }
+        changed = true;
+    }
+    let Some(mut reader) = PAGE_READER.with(|r| r.borrow().clone()) else {
+        return changed;
+    };
+    // Page turns from the stock buttons: forward needs the cached next id, back pops.
+    for turn in script.take_item_text_page_turns() {
+        if turn > 0 {
+            let next = reader
+                .visited
+                .last()
+                .and_then(|&p| net::ui_page_text(p))
+                .map(|(_, next)| next)
+                .filter(|&next| next != 0);
+            if let Some(next) = next {
+                reader.visited.push(next);
+                net::ask_page_text(next, reader.guid);
+                reader.shown = None;
+                changed = true;
+            }
+        } else if reader.visited.len() > 1 {
+            reader.visited.pop();
+            reader.shown = None;
+            changed = true;
+        }
+    }
+    // Persist the turn walk before any early return, so a missing template does not drop it.
+    PAGE_READER.with(|r| *r.borrow_mut() = Some(reader.clone()));
+    let Some(entry) = net::ui_unit(reader.guid).and_then(|u| u.fields.object_entry()) else {
+        // The object left the stream (a session change): the window has nothing left to read.
+        changed |= close_page_reader(script);
+        return changed;
+    };
+    let Some(template) = net::ui_go_template(entry) else {
+        return changed;
+    };
+    // Not a readable plaque (or no page at all): nothing to show.
+    if template.type_id != net::GO_TYPE_TEXT || template.page_id == 0 {
+        changed |= close_page_reader(script);
+        return changed;
+    }
+    if reader.visited.is_empty() {
+        reader.visited.push(template.page_id);
+    }
+    let current = *reader.visited.last().expect("seeded above");
+    if !reader.begun {
+        script.set_item_text(Some(ItemTextState {
+            item: template.name.clone(),
+            creator: None,
+            text: String::new(),
+            page: 1,
+            has_next: false,
+            material: None,
+        }));
+        fire(script, "ITEM_TEXT_BEGIN", Vec::new());
+        reader.begun = true;
+        changed = true;
+    }
+    match net::ui_page_text(current) {
+        Some((text, next)) => {
+            if reader.shown != Some(current) {
+                let self_guid = net::ui_self_guid();
+                let text = crate::npc_text::substitute_subject(&text, self_guid);
+                script.set_item_text(Some(ItemTextState {
+                    item: template.name.clone(),
+                    creator: None,
+                    text,
+                    page: reader.visited.len() as u32,
+                    has_next: next != 0,
+                    material: None,
+                }));
+                fire(script, "ITEM_TEXT_READY", Vec::new());
+                reader.shown = Some(current);
+                changed = true;
+            }
+        }
+        None => net::ask_page_text(current, reader.guid),
+    }
+    PAGE_READER.with(|r| *r.borrow_mut() = Some(reader));
+    changed
+}
+
 /// One label off the player's own language pack: the `GlobalStrings` global FrameXML reads its
 /// text through (`TEXT(BACKPACK_TOOLTIP)` for the bag window), `None` when the chain's Lua has no
 /// such row. A middle-layer label is English in a Chinese install unless it comes from here.
@@ -3144,6 +3276,12 @@ impl Feed {
                     _ => continue,
                 };
                 if row_bag == id {
+                    // A loot landing in an equipped bag rewrites that bag's item object, never
+                    // the player's own fields, so the login-time self scan never asks for the
+                    // new entry: the slot would answer its count but no icon forever. Ask here,
+                    // as the bank path already does; the answer flips the slot's texture and the
+                    // diff fires `BAG_UPDATE` into the visible frame.
+                    net::ask_item_template(item.entry);
                     let template = net::ui_item_slot_template(item.entry);
                     slots.insert(
                         u32::from(item.slot) + 1,
@@ -3857,6 +3995,9 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     let Some(own) = net::ui_self_fields() else {
         return social_changed;
     };
+    // Before any wire line below composes: `ChatFrame.lua:1442` reads this VM's
+    // `GetDefaultLanguage()` to decide whether the `[Common]`/`[Orcish]` header shows.
+    crate::chat_vm::feed_default_language(script, &own);
     let mut ui_changed = social_changed;
     // The model files the interface's panes named with no facts yet. The stock UI's only such
     // ask is the bag buttons' `ItemAnimTemplate` card: its pane sizes from the file's box and
@@ -4022,6 +4163,11 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     // The tutorial banks and the `TUTORIAL_TRIGGER` events they owe, on the same tick: the stock
     // `TutorialFrame`'s pulsing `?` and its popup card (`crates/benilla-app/src/tutorial.rs`).
     crate::tutorial::sync(script);
+    // The stock reader window (letters, books, readable plaques) on the same tick: the page body
+    // arrives from `CMSG_PAGE_TEXT_QUERY` and the stock frame paints it.
+    if sync_item_text(script) {
+        ui_changed = true;
+    }
     // The plates seat on this frame's world and the stock `NAMEPLATES_ON` verbs, so they ride the
     // same tick the feed does (`crates/benilla-app/src/vplates.rs`, across the boundary).
     crate::nameplates::drive(WORLD.with(|w| w.get()), script);
@@ -5607,7 +5753,7 @@ fn attack_keeps(guid: u64) -> bool {
     };
     let (Some(t), Some(p)) = (
         faction_template(&unit.fields),
-        net::ui_self_fields().as_ref().and_then(faction_template),
+        net::ui_self_fields().as_ref().and_then(player_template),
     ) else {
         return true;
     };
@@ -5629,7 +5775,7 @@ pub(crate) fn attackable(guid: u64) -> bool {
     };
     let (Some(t), Some(p)) = (
         faction_template(&unit.fields),
-        net::ui_self_fields().as_ref().and_then(faction_template),
+        net::ui_self_fields().as_ref().and_then(player_template),
     ) else {
         return true;
     };
@@ -5714,6 +5860,19 @@ pub(crate) fn faction_row(id: u32) -> Option<FactionTemplate> {
             .and_then(|c| c.factions.as_ref())
             .and_then(|f| f.template(id))
             .cloned()
+    })
+}
+
+/// The local player's template with the character's race team folded in, the way the client masks
+/// a player (`selection_ring::own_template`). Every 1.12 player carries template 35 "Friendly"
+/// (group 0, enemy 0), so the bare comparator reads a friendly civilian as Neutral - and
+/// `CanAttack` (`< 4` on our reaction) then passes, which gave a plain Stormwind NPC the sword
+/// cursor and a right-click swing.
+pub(crate) fn player_template(own: &ObjectFields) -> Option<FactionTemplate> {
+    CATS.with(|c| {
+        let c = c.borrow();
+        let factions = c.as_ref()?.factions.as_ref()?;
+        crate::selection_ring::own_template(Some(factions), own)
     })
 }
 

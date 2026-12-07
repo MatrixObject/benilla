@@ -5,6 +5,24 @@ use crate::BnWorld;
 
 const RELEASE_WAIT_MAX: f32 = 0.25;
 
+/// The reference's distance volume curve reaches silence around this many yards.
+const SOUND_RANGE: f32 = 45.0;
+
+/// `HITINFO_MISS`, `HITINFO_CRITICAL` and `HITINFO_LEFTSWING` (1.12 wire).
+const HITINFO_MISS: u32 = 0x10;
+const HITINFO_CRITICAL: u32 = 0x80;
+const HITINFO_LEFTSWING: u32 = 0x4;
+
+/// `(DONOTRENAME)Combat Miss 1H/2H`, the whiff whooshes (`0x4575b0`'s name cache).
+const COMBAT_MISS_1H: u32 = 7080;
+const COMBAT_MISS_2H: u32 = 7081;
+
+/// Weapon subclasses swung two-handed, the 2H miss whoosh's set (`0x624c36`).
+const TWO_HANDED: [u32; 6] = [1, 5, 6, 8, 10, 17];
+
+/// The fist subclass, what an empty or non-weapon hand swings as.
+const UNARMED_SUBCLASS: u32 = 13;
+
 pub(crate) struct VisualState {
     next_id: u64,
     missiles: HashMap<u64, Missile>,
@@ -89,6 +107,11 @@ pub(crate) fn tick(w: &mut BnWorld, dt: f32) {
                 ..
             } => go(w, &mut state, caster, spell, hits, misses, dest),
             VisualEvent::Fail { caster, spell } => fail(&mut state, caster, spell),
+            VisualEvent::Swing {
+                attacker,
+                victim,
+                hit_info,
+            } => swing_sound(w, attacker, victim, hit_info),
             VisualEvent::ProjectilePosition { .. } | VisualEvent::PreResurrect { .. } => {}
         }
     }
@@ -456,6 +479,7 @@ fn poll_auras(w: &mut BnWorld, state: &mut VisualState) {
 }
 
 fn begin_kit(w: &mut BnWorld, state: &mut VisualState, guid: u64, kit: u32) -> Vec<u64> {
+    ring_kit_sound(w, guid, kit);
     let mut ids = Vec::new();
     let pose = net::ui_unit_pose(guid);
     let facing = net::ui_unit(guid).map_or(0.0, |u| u.facing);
@@ -545,6 +569,7 @@ fn kit_effects(w: &mut BnWorld, kit: u32) -> Vec<(u16, String)> {
 }
 
 fn play_unit_kit(w: &mut BnWorld, state: &mut VisualState, guid: u64, kit: u32) {
+    ring_kit_sound(w, guid, kit);
     let (anim, effects) = kit_from_stages(w, kit);
     if let Some(anim) = anim {
         net::push_event(format!("react|{guid}|{anim}|1"));
@@ -614,6 +639,109 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// The listener is our own body: the raw pointer dance the cast lanes already use.
+fn listener_pos(w: &mut BnWorld) -> Option<[f32; 3]> {
+    crate::player::ui_pos(w as *const BnWorld as *mut BnWorld)
+}
+
+fn falloff(at: [f32; 3], listener: [f32; 3]) -> f32 {
+    ((SOUND_RANGE - distance(at, listener)) / SOUND_RANGE).clamp(0.0, 1.0)
+}
+
+/// Ring a `SpellVisualKit`'s field-13 `SoundEntries` id at its unit, attenuated by distance.
+/// Kits with no sound (most state kits) stay silent.
+fn ring_kit_sound(w: &mut BnWorld, guid: u64, kit: u32) {
+    let sound = crate::fx::visual_catalog(w)
+        .and_then(|v| v.kit(kit).and_then(|k| k.sound));
+    crate::audio::probe_line(format!("spellkit {kit} on {guid} -> sound {sound:?}"));
+    let Some(sound) = sound else {
+        return;
+    };
+    let listener = listener_pos(w);
+    let at = if guid == net::ui_self_guid() {
+        listener
+    } else {
+        net::ui_unit_pose(guid)
+    };
+    let Some(at) = at else { return };
+    crate::audio::play_kit_sound(sound, falloff(at, listener.unwrap_or(at)));
+}
+
+/// The swinging hand's `(class, subclass)`, only when it holds a weapon (`ItemClass` 2).
+fn attacker_weapon(attacker: u64, offhand: bool) -> Option<(u32, u32)> {
+    let unit = net::ui_unit(attacker)?;
+    if unit.kind != 4 {
+        return None;
+    }
+    let entry = unit
+        .fields
+        .player_visible_item_entry(if offhand { 16 } else { 15 })?;
+    if entry == 0 {
+        return None;
+    }
+    let info = net::ui_item_info(entry);
+    (info.class == 2).then_some((info.class, info.subclass))
+}
+
+fn load_subclass(w: &mut BnWorld) -> Option<&benilla_formats::ItemSubClassCatalog> {
+    if w.item_subclass.is_none() {
+        w.item_subclass = w
+            .chain
+            .as_mut()
+            .and_then(|c| benilla_formats::load_item_sub_classes(c).ok());
+    }
+    w.item_subclass.as_ref()
+}
+
+fn load_weapon_swings(w: &mut BnWorld) -> Option<&benilla_formats::WeaponSwingCatalog> {
+    if w.weapon_swings.is_none() {
+        w.weapon_swings = w
+            .chain
+            .as_mut()
+            .and_then(|c| benilla_formats::load_weapon_swing_catalog(c).ok());
+    }
+    w.weapon_swings.as_ref()
+}
+
+/// A melee swing's whoosh: `WeaponSwingSounds2` by the weapon's `WeaponSwingSize` and the
+/// crit bit for a connecting swing, the fixed miss kit by handedness for a whiff.
+fn swing_sound(w: &mut BnWorld, attacker: u64, _victim: u64, hit_info: u32) {
+    let Some(listener) = listener_pos(w) else {
+        return;
+    };
+    let at = if attacker == net::ui_self_guid() {
+        listener
+    } else {
+        match net::ui_unit_pose(attacker) {
+            Some(pos) => pos,
+            None => return,
+        }
+    };
+    let offhand = hit_info & HITINFO_LEFTSWING != 0;
+    let (class, subclass) = attacker_weapon(attacker, offhand).unwrap_or((2, UNARMED_SUBCLASS));
+    let kit = if hit_info & HITINFO_MISS != 0 {
+        if TWO_HANDED.contains(&subclass) {
+            COMBAT_MISS_2H
+        } else {
+            COMBAT_MISS_1H
+        }
+    } else {
+        let weight = load_subclass(w)
+            .and_then(|c| c.weapon_swing_size(class, subclass))
+            .unwrap_or(0);
+        let Some(kit) =
+            load_weapon_swings(w).and_then(|c| c.kit(weight, hit_info & HITINFO_CRITICAL != 0))
+        else {
+            return;
+        };
+        kit
+    };
+    crate::audio::probe_line(format!(
+        "swing {attacker} hit_info {hit_info:#x} class {class} subclass {subclass} -> kit {kit}"
+    ));
+    crate::audio::play_kit_sound(kit, falloff(at, listener));
 }
 
 fn launch_outcome_code(code: u8) -> u8 {

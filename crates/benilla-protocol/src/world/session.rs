@@ -861,6 +861,15 @@ impl WorldSession {
         )
     }
 
+    /// Ask one page of a readable item or `GAMEOBJECT_TYPE_TEXT` object
+    /// (`CMSG_PAGE_TEXT_QUERY`), answered one page per packet.
+    pub fn page_text_query(&mut self, page_id: u32, guid: u64) -> Result<()> {
+        self.send(
+            opcode::CMSG_PAGE_TEXT_QUERY,
+            &messages::page_text_query(page_id, guid),
+        )
+    }
+
     /// Take one loot row; `loot_slot` is the 0-based row of the `SMSG_LOOT_RESPONSE`.
     pub fn autostore_loot_item(&mut self, loot_slot: u8) -> Result<()> {
         self.send(

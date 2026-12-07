@@ -705,6 +705,11 @@ pub struct BnWorld {
     item_display: Option<benilla_formats::ItemDisplayCatalog>,
     char_geosets: Option<benilla_formats::CharacterGeosets>,
 
+    /// `ItemSubClass.dbc`'s `WeaponSwingSize` and `WeaponSwingSounds2.dbc`, loaded once for the
+    /// melee whoosh.
+    item_subclass: Option<benilla_formats::ItemSubClassCatalog>,
+    weapon_swings: Option<benilla_formats::WeaponSwingCatalog>,
+
     /// `LoadingScreens.dbc`, `GameTips.dbc` and `Map.dbc`, parsed once on the first loading-screen
     /// raise; a read failure degrades to no art / no tip and is not retried.
     loading_screens: Option<benilla_formats::LoadingScreenCatalog>,
@@ -958,6 +963,9 @@ pub extern "C" fn bn_init(data_dir: *const c_char) -> *mut BnWorld {
         item_display: None,
 
         char_geosets: None,
+
+        item_subclass: None,
+        weapon_swings: None,
 
         loading_screens: None,
 
@@ -2888,6 +2896,8 @@ pub struct WmoSub {
     tex: String,
     /// MOMT flag 0x04: emit triangles two-sided (no back-face culling).
     two_sided: bool,
+    /// `two_sided` widened by the blend rule below; the emit loops read this one.
+    emit_two_sided: bool,
     /// Blend class (0..4, `0x100` = additive), `bn_doodad_blend`'s encoding.
     blend: u32,
     /// The WMO group this batch was authored in (`u16::MAX` when the model's
@@ -2905,6 +2915,15 @@ pub struct WmoSub {
     /// interior `lit_window` light and its authored blend, never the opaque
     /// interior bake.
     window: bool,
+    /// M2 billboard bone kind: 0 = none, 1 spherical, 2 lock-X, 3 lock-Y,
+    /// 4 lock-Z. The submesh turns about `bb_pivot` to face the camera.
+    bb_kind: u32,
+    /// The billboard pivot transformed like a baked vertex (tile-local UE).
+    bb_pivot: [f32; 3],
+    /// The placement rotation in UE axes, column-major (`M·R·M`): the host
+    /// builds the per-frame facing from it and rotates `V − pivot` by the
+    /// result.
+    bb_basis: [f32; 9],
 }
 
 /// One WMO instance baked into tile-local UE axes: `world = position + in_wow·v`,
@@ -3106,7 +3125,43 @@ fn build_wmo_flat_q(
                 .find(|c| chain.is_some_and(|ch| ch.contains(c)))
                 .unwrap_or_default()
         });
+        // Billboard card (`Human\Passive Doodads\Signs\*` chains): the host
+        // turns it toward the camera every frame. Bake the pivot exactly like a
+        // vertex, and carry the placement basis in UE axes (columns of
+        // `M·R·M`: the Y mirror negates its second column).
+        let (bb_kind, bb_pivot, bb_basis) = match sm.billboard.as_ref() {
+            Some(bb) => {
+                let kind = match bb.kind {
+                    benilla_formats::BillboardKind::Spherical => 1u32,
+                    benilla_formats::BillboardKind::LockX => 2,
+                    benilla_formats::BillboardKind::LockY => 3,
+                    benilla_formats::BillboardKind::LockZ => 4,
+                };
+                let pivot = [bb.pivot[0] * scale, bb.pivot[1] * scale, bb.pivot[2] * scale];
+                let r = q_rot(q, pivot);
+                let (px, py, pz) = wow_vec_to_ue(
+                    r[0] + position[0] - center.0,
+                    r[1] + position[1] - center.1,
+                    r[2] + position[2],
+                );
+                let ax = q_rot(q, [1.0, 0.0, 0.0]);
+                let ay = q_rot(q, [0.0, 1.0, 0.0]);
+                let az = q_rot(q, [0.0, 0.0, 1.0]);
+                let (c0x, c0y, c0z) = wow_vec_to_ue(ax[0], ax[1], ax[2]);
+                let (c1x, c1y, c1z) = wow_vec_to_ue(-ay[0], -ay[1], -ay[2]);
+                let (c2x, c2y, c2z) = wow_vec_to_ue(az[0], az[1], az[2]);
+                (
+                    kind,
+                    [px, py, pz],
+                    [c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z],
+                )
+            }
+            None => (0, [0.0; 3], [0.0; 9]),
+        };
         out.subs.push(WmoSub {
+            bb_kind,
+            bb_pivot,
+            bb_basis,
             vtx0,
             vtx_n: sm.positions.len() as u32,
             idx0,
@@ -3123,6 +3178,11 @@ fn build_wmo_flat_q(
             window: sm.window,
             tex,
             two_sided: sm.two_sided,
+            // Vanilla cut-outs (sign chains, tree foliage cards) are thin single planes whose
+            // material does not always set the 0x04 two-sided bit; the 335 client draws them
+            // from behind, so an alpha-tested batch is emitted two-sided as well.
+            emit_two_sided: sm.two_sided
+                || sm.blend == benilla_formats::ModelBlend::AlphaTest,
             blend: match sm.blend {
                 benilla_formats::ModelBlend::Opaque => 0,
                 benilla_formats::ModelBlend::AlphaTest => 1,
@@ -4108,7 +4168,7 @@ pub extern "C" fn bn_wmo_instance_fill_triangles(
                     b: f.idx[k + 1],
                     c: f.idx[k + 2],
                     material: j.min(255) as u8,
-                    flags: if sm.two_sided { 1 } else { 0 },
+                    flags: if sm.emit_two_sided { 1 } else { 0 },
                 };
             }
         }
@@ -4187,7 +4247,7 @@ pub extern "C" fn bn_wmo_instance_fill_triangles_range(
                     b: f.idx[k + 1],
                     c: f.idx[k + 2],
                     material: j.min(255) as u8,
-                    flags: if sm.two_sided { 1 } else { 0 },
+                    flags: if sm.emit_two_sided { 1 } else { 0 },
                 };
             }
             k += 3;
@@ -5180,7 +5240,7 @@ pub extern "C" fn bn_doodad_fill_triangles(
                     b: f.idx[k + 1],
                     c: f.idx[k + 2],
                     material: j.min(255) as u8,
-                    flags: if sm.two_sided { 1 } else { 0 },
+                    flags: if sm.emit_two_sided { 1 } else { 0 },
                 };
             }
         }
@@ -5446,6 +5506,42 @@ pub extern "C" fn bn_doodad_wrap(world: *const BnWorld, i: u32, j: u32, out: *mu
     let sm = &subs[sm];
     unsafe {
         *out = (sm.wrap_x as u32) | ((sm.wrap_y as u32) << 1);
+    }
+    1
+}
+
+/// Billboard data of loaded doodad `i` submesh `j` into `out` (13 floats):
+/// `out[0]` = kind (1 spherical, 2 lock-X, 3 lock-Y, 4 lock-Z), `out[1..4]`
+/// = the pivot baked like a vertex (tile-local UE yards), `out[4..13]` = the
+/// placement rotation in UE axes, column-major. Returns 1 for a billboard
+/// batch, 0 otherwise (or before the doodad is loaded). The host turns the
+/// card about the pivot on every camera change, the way the client's
+/// billboard bones rebuild their palette.
+#[no_mangle]
+pub extern "C" fn bn_doodad_billboard(
+    world: *const BnWorld,
+    i: u32,
+    j: u32,
+    out: *mut f32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
+    if world.is_null() || out.is_null() {
+        return 0;
+    }
+    let Some(sm) = doodad_flat(world, i).and_then(|f| f.subs.get(j as usize)) else {
+        return 0;
+    };
+    if sm.bb_kind == 0 {
+        return 0;
+    }
+    unsafe {
+        *out = sm.bb_kind as f32;
+        for k in 0..3 {
+            *out.add(1 + k) = sm.bb_pivot[k];
+        }
+        for k in 0..9 {
+            *out.add(4 + k) = sm.bb_basis[k];
+        }
     }
     1
 }
@@ -8724,6 +8820,221 @@ fn skin_vertices(model: &benilla_m2::M2Model, mats: &[BnMat4]) -> Vec<[f32; 3]> 
     out
 }
 
+fn vnorm(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1.0e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+fn vcross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn inverse_3x3_rows(m: &BnMat4) -> Option<[[f32; 3]; 3]> {
+    let (a, b, c) = (m[0], m[1], m[2]);
+    let (d, e, f) = (m[4], m[5], m[6]);
+    let (g, h, i) = (m[8], m[9], m[10]);
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if det.abs() < 1.0e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    Some([
+        [
+            (e * i - f * h) * inv,
+            (c * h - b * i) * inv,
+            (b * f - c * e) * inv,
+        ],
+        [
+            (f * g - d * i) * inv,
+            (a * i - c * g) * inv,
+            (c * d - a * f) * inv,
+        ],
+        [
+            (d * h - e * g) * inv,
+            (b * g - a * h) * inv,
+            (a * e - b * d) * inv,
+        ],
+    ])
+}
+
+fn mat4_affine_inverse(m: &BnMat4) -> Option<BnMat4> {
+    let inv = inverse_3x3_rows(m)?;
+    let mut out = [0.0f32; 16];
+    for row in 0..3 {
+        for col in 0..3 {
+            out[row * 4 + col] = inv[row][col];
+        }
+    }
+    out[15] = 1.0;
+    for col in 0..3 {
+        out[3 + col * 4] = -(m[3] * inv[0][col] + m[7] * inv[1][col] + m[11] * inv[2][col]);
+    }
+    Some(out)
+}
+
+/// Replace a billboard bone's rotation column triple with the camera-facing
+/// basis, re-anchored about the bone's pivot. The port of the 3.3.5 client's
+/// `billboard_matrix`; the shop-sign chains lean on it every frame.
+fn billboard_matrix(
+    kind: benilla_formats::BillboardKind,
+    posed: &BnMat4,
+    camera: &[f32],
+    pivot: &[f32; 3],
+) -> BnMat4 {
+    let authored = [
+        [posed[0], posed[4], posed[8]],
+        [posed[1], posed[5], posed[9]],
+        [posed[2], posed[6], posed[10]],
+    ];
+    let scale = authored.map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+    let fwd = vnorm([camera[0], camera[1], camera[2]], [0.0, 0.0, 1.0]);
+    let right = vnorm([camera[3], camera[4], camera[5]], [1.0, 0.0, 0.0]);
+    let up = vnorm([camera[6], camera[7], camera[8]], [0.0, 1.0, 0.0]);
+    let (bx, by, bz) = match kind {
+        // Spherical (`0x08`): X toward the viewer, Y screen-right, Z screen-up.
+        benilla_formats::BillboardKind::Spherical => ([-fwd[0], -fwd[1], -fwd[2]], right, up),
+        // Lock-Z (`0x40`): keep the authored Z, rebuild the in-plane pair.
+        benilla_formats::BillboardKind::LockZ => {
+            let bz = vnorm(authored[2], up);
+            let by = vnorm(vcross(fwd, bz), right);
+            let bx = vcross(by, bz);
+            (bx, by, bz)
+        }
+        benilla_formats::BillboardKind::LockX => {
+            let bx = vnorm(authored[0], [-fwd[0], -fwd[1], -fwd[2]]);
+            let bz = vnorm(vcross(fwd, bx), up);
+            let by = vcross(bz, bx);
+            (bx, by, bz)
+        }
+        benilla_formats::BillboardKind::LockY => {
+            let by = vnorm(authored[1], right);
+            let bx = vnorm(vcross(fwd, by), [-fwd[0], -fwd[1], -fwd[2]]);
+            let bz = vcross(bx, by);
+            (bx, by, bz)
+        }
+    };
+    let basis = [bx, by, bz];
+    let mut out = *posed;
+    for col in 0..3 {
+        for row in 0..3 {
+            out[row * 4 + col] = basis[col][row] * scale[col];
+        }
+    }
+    // Re-anchor about the pivot: the joint stays put only when the new
+    // translation column is `q - B·S·p` (see `bone_local_matrix`).
+    let mut rp = [0.0f32; 3];
+    let mut bp = [0.0f32; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            rp[row] += posed[row * 4 + col] * pivot[col];
+            bp[row] += basis[col][row] * scale[col] * pivot[col];
+        }
+        out[3 + row * 4] += rp[row] - bp[row];
+    }
+    out
+}
+
+/// Turn every separable billboard bone's palette toward the camera (the
+/// client's billboard palette replacement), then recompose the descendants
+/// that were rigidly riding that bone.
+fn apply_billboards(
+    model: &benilla_m2::M2Model,
+    non_separable: &[u16],
+    mats: &mut [BnMat4],
+    camera: &[f32],
+) {
+    if !model
+        .bones
+        .iter()
+        .any(|bone| benilla_formats::BillboardKind::from_bone_flags(bone.flags.bits()).is_some())
+    {
+        return;
+    }
+    let original = mats.to_vec();
+    let mut changed = vec![false; mats.len()];
+    for i in 0..mats.len().min(model.bones.len()) {
+        let bone = &model.bones[i];
+        let parent = usize::try_from(bone.parent).ok().filter(|&p| p < i);
+        if parent.is_some_and(|p| changed[p]) {
+            if let Some(p) = parent {
+                if let Some(inv) = mat4_affine_inverse(&original[p]) {
+                    mats[i] = mat4_mul(&mat4_mul(&mats[p], &inv), &original[i]);
+                    changed[i] = true;
+                }
+            }
+        }
+        if let Some(kind) = benilla_formats::BillboardKind::from_bone_flags(bone.flags.bits()) {
+            if !non_separable.contains(&(i as u16)) {
+                // The palette's pivot: the same WoW-to-UE flip the bone
+                // matrices are built with (`bn_bones_from_model`).
+                mats[i] = billboard_matrix(
+                    kind,
+                    &mats[i],
+                    camera,
+                    &[bone.pivot.x, -bone.pivot.y, bone.pivot.z],
+                );
+                changed[i] = true;
+            }
+        }
+    }
+}
+
+/// Skinned normals through the inverse-transpose of each vertex's blended
+/// frame (the client draws a billboard card lit by its turned basis).
+fn skin_normals(model: &benilla_m2::M2Model, mats: &[BnMat4]) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(model.vertices.len());
+    for v in &model.vertices {
+        let local = [v.normal.x, -v.normal.y, v.normal.z];
+        let idxs = [
+            v.bone_indices[0] as usize,
+            v.bone_indices[1] as usize,
+            v.bone_indices[2] as usize,
+            v.bone_indices[3] as usize,
+        ];
+        let ws = [
+            v.bone_weights[0] as f32 / 255.0,
+            v.bone_weights[1] as f32 / 255.0,
+            v.bone_weights[2] as f32 / 255.0,
+            v.bone_weights[3] as f32 / 255.0,
+        ];
+        let mut frame: BnMat4 = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for k in 0..4 {
+            if idxs[k] >= mats.len() {
+                continue;
+            }
+            let m = &mats[idxs[k]];
+            for row in 0..3 {
+                for col in 0..3 {
+                    frame[row * 4 + col] += ws[k] * m[row * 4 + col];
+                }
+            }
+        }
+        out.push(if let Some(inv) = inverse_3x3_rows(&frame) {
+            vnorm(
+                [
+                    local[0] * inv[0][0] + local[1] * inv[1][0] + local[2] * inv[2][0],
+                    local[0] * inv[0][1] + local[1] * inv[1][1] + local[2] * inv[2][1],
+                    local[0] * inv[0][2] + local[1] * inv[1][2] + local[2] * inv[2][2],
+                ],
+                [0.0, 0.0, 1.0],
+            )
+        } else {
+            vnorm(local, [0.0, 0.0, 1.0])
+        });
+    }
+    out
+}
+
 /// A parsed M2 rig kept for the duration of the session: the animation tick
 /// calls `bn_model_skinned_positions` every frame, and re-reading + re-parsing
 /// the model (plus its bone and global-sequence tables) cost ~10 ms per call.
@@ -8734,6 +9045,10 @@ struct M2Rig {
     global_seqs: Vec<u32>,
 
     bones: Vec<BnBone>,
+
+    /// Billboard bones the card split declines as not rigidly separable: their
+    /// palette must stay skinned to the parent instead of facing the camera.
+    non_separable: Vec<u16>,
 }
 
 fn m2_rig_cache() -> &'static Mutex<HashMap<String, Arc<M2Rig>>> {
@@ -8764,12 +9079,16 @@ fn m2_rig_cached(archives: &[Archive], path: &str) -> Option<Arc<M2Rig>> {
 
     let bones = parse_m2_bones(&cached.bytes)?;
 
+    let non_separable = benilla_formats::non_separable_billboard_bones(&cached.bytes);
+
     let rig = Arc::new(M2Rig {
         cached,
 
         global_seqs,
 
         bones,
+
+        non_separable,
     });
 
     let mut cache = m2_rig_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -9262,6 +9581,252 @@ pub extern "C" fn bn_model_skinned_positions_masked_twist(
         (twist_spine, twist_head),
         out,
         cap,
+    )
+}
+
+/// Whether the cached model has an authored billboard bone (shop-sign chains,
+/// mount manes). The model path only re-poses such bodies as the view turns.
+#[no_mangle]
+pub extern "C" fn bn_model_has_billboards(world: *const BnWorld, model_path: *const c_char) -> u32 {
+    if world.is_null() || model_path.is_null() {
+        return 0;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return 0;
+    };
+    let w = unsafe { &*world };
+    m2_rig_cached(&w.archives, p).is_some_and(|rig| {
+        rig.cached
+            .format
+            .model()
+            .bones
+            .iter()
+            .any(|bone| benilla_formats::BillboardKind::from_bone_flags(bone.flags.bits()).is_some())
+    }) as u32
+}
+
+fn billboard_skinned_impl(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    camera: *const f32,
+    out: *mut f32,
+    cap: u32,
+    pose: impl FnOnce(&M2Rig, &[f32]) -> Vec<[f32; 3]>,
+) -> u32 {
+    if world.is_null() || model_path.is_null() || camera.is_null() || out.is_null() {
+        return 0;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return 0;
+    };
+    let w = unsafe { &*world };
+    let Some(rig) = m2_rig_cached(&w.archives, p) else {
+        return 0;
+    };
+    let camera = unsafe { std::slice::from_raw_parts(camera, 9) };
+    let verts = pose(&rig, camera);
+    let n = verts.len().min(cap as usize);
+    for (i, v) in verts.iter().take(n).enumerate() {
+        unsafe {
+            *out.add(i * 3) = v[0];
+            *out.add(i * 3 + 1) = v[1];
+            *out.add(i * 3 + 2) = v[2];
+        }
+    }
+    n as u32
+}
+
+/// Skinned positions with the billboard-bone palette replacement, in UE axes.
+#[no_mangle]
+pub extern "C" fn bn_model_skinned_positions_twist_billboards(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    anim_idx: u32,
+    time_ms: u32,
+    twist_spine: f32,
+    twist_head: f32,
+    camera: *const f32,
+    out: *mut f32,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    billboard_skinned_impl(world, model_path, camera, out, cap, |rig, camera| {
+        let model = rig.cached.format.model();
+        let mut mats: Vec<BnMat4> = (0..rig.bones.len())
+            .map(|i| {
+                bone_matrix_at(
+                    &rig.bones,
+                    anim_idx as usize,
+                    time_ms,
+                    time_ms,
+                    &rig.global_seqs,
+                    i,
+                )
+            })
+            .collect();
+        twist_pose(&rig.bones, &mut mats, twist_spine, twist_head);
+        apply_billboards(model, &rig.non_separable, &mut mats, camera);
+        skin_vertices(model, &mats)
+    })
+}
+
+/// The masked two-clip pose with the same billboard palette replacement.
+#[no_mangle]
+pub extern "C" fn bn_model_skinned_positions_masked_twist_billboards(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    base_anim: u32,
+    base_ms: u32,
+    over_anim: u32,
+    over_ms: u32,
+    weight: f32,
+    twist_spine: f32,
+    twist_head: f32,
+    camera: *const f32,
+    out: *mut f32,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    billboard_skinned_impl(world, model_path, camera, out, cap, |rig, camera| {
+        let model = rig.cached.format.model();
+        let upper = upper_subtree(&rig.bones, 4);
+        let mut mats = masked_bone_matrices(
+            &rig.bones,
+            &rig.global_seqs,
+            (base_anim as usize, base_ms, base_ms),
+            (over_anim as usize, over_ms, over_ms),
+            weight,
+            &upper,
+        );
+        twist_pose(&rig.bones, &mut mats, twist_spine, twist_head);
+        apply_billboards(model, &rig.non_separable, &mut mats, camera);
+        skin_vertices(model, &mats)
+    })
+}
+
+fn billboard_skinned_vertices_impl(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    camera: *const f32,
+    out: *mut f32,
+    out_normals: *mut f32,
+    cap: u32,
+    pose: impl FnOnce(&M2Rig, &[f32]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>),
+) -> u32 {
+    if world.is_null()
+        || model_path.is_null()
+        || camera.is_null()
+        || out.is_null()
+        || out_normals.is_null()
+    {
+        return 0;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return 0;
+    };
+    let w = unsafe { &*world };
+    let Some(rig) = m2_rig_cached(&w.archives, p) else {
+        return 0;
+    };
+    let camera = unsafe { std::slice::from_raw_parts(camera, 9) };
+    let (verts, normals) = pose(&rig, camera);
+    let n = verts.len().min(cap as usize);
+    for i in 0..n {
+        unsafe {
+            *out.add(i * 3) = verts[i][0];
+            *out.add(i * 3 + 1) = verts[i][1];
+            *out.add(i * 3 + 2) = verts[i][2];
+            *out_normals.add(i * 3) = normals[i][0];
+            *out_normals.add(i * 3 + 1) = normals[i][1];
+            *out_normals.add(i * 3 + 2) = normals[i][2];
+        }
+    }
+    n as u32
+}
+
+/// Skinned positions and normals with the billboard-bone palette replacement.
+#[no_mangle]
+pub extern "C" fn bn_model_skinned_positions_twist_billboards_normals(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    anim_idx: u32,
+    time_ms: u32,
+    twist_spine: f32,
+    twist_head: f32,
+    camera: *const f32,
+    out: *mut f32,
+    out_normals: *mut f32,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    billboard_skinned_vertices_impl(
+        world,
+        model_path,
+        camera,
+        out,
+        out_normals,
+        cap,
+        |rig, camera| {
+            let model = rig.cached.format.model();
+            let mut mats: Vec<BnMat4> = (0..rig.bones.len())
+                .map(|i| {
+                    bone_matrix_at(
+                        &rig.bones,
+                        anim_idx as usize,
+                        time_ms,
+                        time_ms,
+                        &rig.global_seqs,
+                        i,
+                    )
+                })
+                .collect();
+            twist_pose(&rig.bones, &mut mats, twist_spine, twist_head);
+            apply_billboards(model, &rig.non_separable, &mut mats, camera);
+            (skin_vertices(model, &mats), skin_normals(model, &mats))
+        },
+    )
+}
+
+/// The masked two-clip pose with billboard positions and normals.
+#[no_mangle]
+pub extern "C" fn bn_model_skinned_positions_masked_twist_billboards_normals(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    base_anim: u32,
+    base_ms: u32,
+    over_anim: u32,
+    over_ms: u32,
+    weight: f32,
+    twist_spine: f32,
+    twist_head: f32,
+    camera: *const f32,
+    out: *mut f32,
+    out_normals: *mut f32,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    billboard_skinned_vertices_impl(
+        world,
+        model_path,
+        camera,
+        out,
+        out_normals,
+        cap,
+        |rig, camera| {
+            let model = rig.cached.format.model();
+            let upper = upper_subtree(&rig.bones, 4);
+            let mut mats = masked_bone_matrices(
+                &rig.bones,
+                &rig.global_seqs,
+                (base_anim as usize, base_ms, base_ms),
+                (over_anim as usize, over_ms, over_ms),
+                weight,
+                &upper,
+            );
+            twist_pose(&rig.bones, &mut mats, twist_spine, twist_head);
+            apply_billboards(model, &rig.non_separable, &mut mats, camera);
+            (skin_vertices(model, &mats), skin_normals(model, &mats))
+        },
     )
 }
 
@@ -10334,6 +10899,8 @@ pub extern "C" fn bn_ui_load(world: *mut BnWorld) -> u32 {
     BN_LATCH.with(|l| l.borrow_mut().clear());
     // The engine clears the nameplate toggles with the VM it loads.
     nameplates::clear_bits();
+    // A fresh VM has no `ChatFrame.defaultLanguage`; its first tick pushes one in.
+    chat_vm::reset_default_language();
     // The zone caches are the VM's too: every load is a first world enter, whose zone id change
     // splashes the zone name.
     zone_text::clear();
@@ -11570,6 +12137,63 @@ pub extern "C" fn bn_ui_message_lines(frame: *const c_char, buf: *mut c_char, ca
                 ));
             }
             Some(text)
+        })
+    }));
+    let Ok(Some(text)) = out else {
+        return 0;
+    };
+    let n = (text.len() as u64).min(cap as u64 - 1) as usize;
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buf as *mut u8, n);
+        *buf.add(n) = 0;
+    }
+    n as u32
+}
+
+/// One line per visible nameplate frame: `left, top, width, height`. The frames are the children
+/// of `WorldFrame`, which is how the nameplate driver parents them; the order matches the dump
+/// walk (both depth-first over `GetChildren`), so the host can pair the rows it already has and
+/// re-seat them every drawn frame instead of waiting for the next dump.
+const PLATE_FRAMES_LUA: &str = r#"
+    local out = {}
+    if BN_PLATE_WORLD == nil then
+        local r = EnumerateFrames()
+        while r do
+            if r:GetName() == "WorldFrame" then BN_PLATE_WORLD = r break end
+            r = EnumerateFrames(r)
+        end
+    end
+    local world = BN_PLATE_WORLD
+    if world then
+        local children = {world:GetChildren()}
+        for i = 1, table.getn(children) do
+            local f = children[i]
+            if f:IsVisible() then
+                local ok, l, t, w, h = pcall(function()
+                    return f:GetLeft(), f:GetTop(), f:GetWidth(), f:GetHeight()
+                end)
+                if ok and type(l) == "number" and type(t) == "number"
+                   and type(w) == "number" and type(h) == "number" then
+                    table.insert(out, string.format("%.1f\t%.1f\t%.1f\t%.1f", l, t, w, h))
+                end
+            end
+        end
+    end
+    return table.concat(out, "\n")
+"#;
+
+#[no_mangle]
+pub extern "C" fn bn_ui_plate_frames(buf: *mut c_char, cap: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
+    if buf.is_null() || cap == 0 {
+        return 0;
+    }
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        BN_UI.with(|slot| {
+            let mut held = slot.borrow_mut();
+            let s = held.as_mut()?;
+            s.eval::<String>(PLATE_FRAMES_LUA).ok()
         })
     }));
     let Ok(Some(text)) = out else {
@@ -13530,9 +14154,11 @@ fn resolve_binding(script: &benilla_ui::script::UiScript, name: &str, mods: u32)
 fn focus_chat_box(script: &mut benilla_ui::script::UiScript) {
     use benilla_ui::mlua::Value;
     let _ = script.eval::<Value>(
-        "if ChatEdit_FocusActiveWindow then \
-             ChatEdit_FocusActiveWindow() \
-         elseif DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.editBox then \
+        // `ChatFrame_OpenChat('')` is the stock show+focus entry, but this frame chain's
+        // version raises inside the call, so guard it: the box still needs its own Show.
+        "if ChatFrame_OpenChat then pcall(ChatFrame_OpenChat, '') end \
+         if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.editBox then \
+             DEFAULT_CHAT_FRAME.editBox:Show() \
              DEFAULT_CHAT_FRAME.editBox:SetFocus() \
          end",
     );

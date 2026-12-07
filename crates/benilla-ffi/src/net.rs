@@ -374,6 +374,13 @@ pub struct BnNetUnit {
     /// loot, so the reference's corpse sparkle is armed (`0x5d6e30`/`0x600640`,
     /// "HARDCODED Loot Art" at attach `0x13`) until the server clears the bit.
     pub lootable: u8,
+    /// A GameObject's placement quaternion (`GAMEOBJECT_ROTATION`, x/y/z/w). The model is
+    /// authored upright and only this rotation lays a wall plaque flat; the movement block's
+    /// facing cannot express that tilt. Zero for every other kind.
+    pub quat: [f32; 4],
+    /// `OBJECT_FIELD_SCALE_X`, the render scale the reference multiplies the model by (a
+    /// GameObject's template `size` lands here). 1.0 for every other kind.
+    pub scale: f32,
 }
 
 impl Default for BnNetUnit {
@@ -407,8 +414,24 @@ impl Default for BnNetUnit {
             anim: 0,
             npc_flags: 0,
             lootable: 0,
+            quat: [0.0; 4],
+            scale: 1.0,
         }
     }
+}
+
+/// `GAMEOBJECT_TYPE_TEXT`: the readable plaque/book type whose page chain the stock
+/// `ItemTextFrame` paints.
+pub(crate) const GO_TYPE_TEXT: u32 = 9;
+
+/// A GameObject template's read-only facts: the lock slot plus the type and first page a
+/// readable plaque opens from (the reference reads `data[0]` for `GAMEOBJECT_TYPE_TEXT`).
+#[derive(Clone, Default)]
+pub(crate) struct GoTemplate {
+    pub lock_id: u32,
+    pub type_id: u32,
+    pub page_id: u32,
+    pub name: String,
 }
 
 /// One item template, cached from `SMSG_ITEM_QUERY_SINGLE_RESPONSE` (1.12 ships
@@ -1730,6 +1753,11 @@ pub(crate) enum Cmd {
         reward: u32,
     },
     GameObjUse(u64),
+    /// `CMSG_PAGE_TEXT_QUERY`: one page of a readable item or `GAMEOBJECT_TYPE_TEXT` object.
+    PageTextQuery {
+        page_id: u32,
+        guid: u64,
+    },
     /// `CMSG_AREATRIGGER`: the client entered an `AreaTrigger.dbc` volume.
     AreaTrigger(u32),
     QuestAccept {
@@ -2098,9 +2126,14 @@ struct Shared {
     quest_asked: Mutex<HashSet<u32>>,
     /// The spell book (learned ids, in `SMSG_INITIAL_SPELLS` order).
     spells: Mutex<Vec<u32>>,
-    /// GameObject template lock ids, keyed by entry.
-    go_templates: Mutex<HashMap<u32, u32>>,
+    /// GameObject templates, keyed by entry: the lock slot plus the type and first page a
+    /// readable plaque opens from.
+    go_templates: Mutex<HashMap<u32, GoTemplate>>,
     go_asked: Mutex<std::collections::HashSet<u32>>,
+    /// The readable GameObject whose window the next UI tick should open; drained once.
+    go_read: Mutex<Option<u64>>,
+    /// `PageText.wdb` chain answers by page id: `(text, next page id)`.
+    page_text: Mutex<HashMap<u32, (String, u32)>>,
     /// Occupied action-bar slots: (slot, kind, action).
     actions: Mutex<Vec<(u8, u8, u32)>>,
     /// Casts in flight by caster guid (self included), from SPELL_START until
@@ -2430,6 +2463,8 @@ fn shared() -> &'static Shared {
         spells: Mutex::new(Vec::new()),
         go_templates: Mutex::new(HashMap::new()),
         go_asked: Mutex::new(std::collections::HashSet::new()),
+        go_read: Mutex::new(None),
+        page_text: Mutex::new(HashMap::new()),
         actions: Mutex::new(Vec::new()),
         casts: Mutex::new(HashMap::new()),
         self_cast_release: Mutex::new(None),
@@ -2896,6 +2931,13 @@ pub(crate) enum VisualEvent {
     PreResurrect {
         guid: u64,
     },
+    /// A landed or whiffed melee swing: the resolver rings the attacker's weapon kit
+    /// (`WeaponSwingSounds2` by weight and crit, the miss whoosh by handedness).
+    Swing {
+        attacker: u64,
+        victim: u64,
+        hit_info: u32,
+    },
 }
 
 fn visual_events() -> &'static Mutex<VecDeque<VisualEvent>> {
@@ -3213,6 +3255,46 @@ pub(crate) fn ui_item_slot_template(entry: u32) -> Option<SlotTemplate> {
             consumable: t.info.is_consumable(),
             spell_0: t.info.has_spell_0(),
         })
+}
+
+/// The cached GameObject template (lock, type, first page, name), `None` until the query answers.
+pub(crate) fn ui_go_template(entry: u32) -> Option<GoTemplate> {
+    shared()
+        .go_templates
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&entry)
+        .cloned()
+}
+
+/// The readable GameObject the next UI tick should open; drained once.
+pub(crate) fn take_go_read() -> Option<u64> {
+    shared()
+        .go_read
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// A `PageText.wdb` page's `(text, next page id)` from the cache.
+pub(crate) fn ui_page_text(page: u32) -> Option<(String, u32)> {
+    shared()
+        .page_text
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&page)
+        .cloned()
+}
+
+/// Ask for one page (`CMSG_PAGE_TEXT_QUERY`), once per page id.
+pub(crate) fn ask_page_text(page: u32, guid: u64) {
+    if page == 0 || ui_page_text(page).is_some() {
+        return;
+    }
+    let _ = send_cmd(Cmd::PageTextQuery {
+        page_id: page,
+        guid,
+    });
 }
 
 /// Ask once for a template the UI needs to name or draw, the way the vendor list asks for the
@@ -4523,6 +4605,11 @@ fn worker(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+                *sh.go_read.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                sh.page_text
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 crate::gossip_vm::clear_session();
                 crate::battlefield_vm::clear_session();
                 crate::quest_log_vm::clear_session();
@@ -5230,6 +5317,9 @@ fn run_world(
                 }
                 Ok(Cmd::GameObjUse(guid)) => {
                     let _ = session.gameobj_use(guid);
+                }
+                Ok(Cmd::PageTextQuery { page_id, guid }) => {
+                    let _ = session.page_text_query(page_id, guid);
                 }
                 Ok(Cmd::AreaTrigger(trigger_id)) => {
                     let body = benilla_protocol::messages::area_trigger(trigger_id);
@@ -7203,7 +7293,19 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 *entry,
                 info.as_ref().map_or(0, |i| i.type_id),
                 info.as_ref().map_or(&[0; 24], |i| &i.data),
+                info.as_ref().map_or(String::new(), |i| i.name.clone()),
             );
+        }
+        // `PageText.wdb` answers, one page per packet; the reader re-reads the cache each tick.
+        ServerPacket::PageTextQueryResponse {
+            page_id,
+            text,
+            next_page_id,
+        } => {
+            sh.page_text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*page_id, (text.clone(), *next_page_id));
         }
         // Creature templates: the target frame's name, rank (elite/boss) and
         // creature type come from here; 1.12 answers with `info = None` for an
@@ -7308,6 +7410,13 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             // the numbers below are the victim's side.
             if s.attacker != 0 && s.hit_info & 0x10000 == 0 {
                 sh.event(format!("animate|swing|{}|{}", s.attacker, s.hit_info));
+                // The swing's sound rides the same record (`0x6246a0`): the game thread
+                // resolves the weapon's weight and rings the kit beside the animation.
+                push_visual_event(VisualEvent::Swing {
+                    attacker: s.attacker,
+                    victim: s.victim,
+                    hit_info: s.hit_info,
+                });
             }
             // `displayed` is the client gate: a dodged or
             // parried on-next-swing ability gets neither log line nor number.
@@ -8956,6 +9065,15 @@ fn queued(cmd: Cmd, kind: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
     let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
+    if guid == 0 {
+        // An empty-world click settles as `SetSelection(0)`: the pick ran, nothing was under the
+        // cursor, and the reference still sends the selection command (the server has no echo).
+        return if button == 0 {
+            queued(Cmd::Target(0), 3)
+        } else {
+            0
+        };
+    }
     let Some(unit) = ui_unit(guid) else {
         return 0;
     };
@@ -8965,6 +9083,19 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
     // A GameObject is used and never selected (`OnUse 0x5f8660`).
     if unit.kind == 5 {
         let sh = shared();
+        // A readable plaque opens its chain from the template's own `data[0]`, locally: this
+        // core never sends SMSG_GAMEOBJECT_PAGETEXT for `GAMEOBJECT_TYPE_TEXT`.
+        if let Some(entry) = unit.fields.object_entry() {
+            let readable = sh
+                .go_templates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&entry)
+                .is_some_and(|t| t.type_id == GO_TYPE_TEXT && t.page_id != 0);
+            if readable {
+                *sh.go_read.lock().unwrap_or_else(|e| e.into_inner()) = Some(guid);
+            }
+        }
         let (cmd, kind) = crate::net::go_interact::action(sh, &unit.fields, guid);
         return if kind == 0 { 0 } else { queued(cmd, kind) };
     }
@@ -9219,6 +9350,15 @@ pub extern "C" fn bn_net_token_guid(token: *const c_char) -> u64 {
 }
 
 /// Number of objects currently tracked from the world stream.
+/// The player's selection guid, the client-side target the reference keeps in `0x493540`
+/// (`ui_selection`). The host's selection ring and 3D-name pass key on it; 0 when nothing is
+/// selected. 1.12 has no server echo of the target, so this is the only source.
+#[no_mangle]
+pub extern "C" fn bn_net_selection() -> u64 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
+    shared().selection.load(Ordering::SeqCst)
+}
+
 #[no_mangle]
 pub extern "C" fn bn_net_unit_count() -> u32 {
     let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
@@ -9900,6 +10040,22 @@ fn unit_row(guid: u64, rec: &UnitRec) -> BnNetUnit {
             }
         },
         npc_flags: f.unit_npc_flags(),
+        // The reference places a GameObject by its placement quaternion, never the movement
+        // block's facing: a plaque's model is authored upright and only this rotation lays it
+        // against the wall (`net/motion.rs`, across the boundary).
+        quat: if rec.kind == 5 {
+            f.gameobject_rotation().unwrap_or([0.0; 4])
+        } else {
+            [0.0; 4]
+        },
+        // The reference's render scale: a GameObject is drawn at `OBJECT_FIELD_SCALE_X`, its
+        // template `size` (the "Archbishop Alonsus Faol" plaque is 1.7). At 1.0 it sits
+        // undersized inside the recess cut for it.
+        scale: if rec.kind == 5 {
+            f.object_scale_x().unwrap_or(1.0)
+        } else {
+            1.0
+        },
     }
 }
 

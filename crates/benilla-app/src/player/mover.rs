@@ -2530,6 +2530,42 @@ impl MoverSession {
         p.settling = false;
     }
 
+    /// 继续行走时的地面扫掠（`ground_clamp_creatures` 的第二臂）：从已经画出的脚底出发，
+    /// 保留服务端的 XZ，只取扫出来的地面 Z；扫不到地面时 `None`，让服务端的座位站着。
+    pub fn ground_step_z(&mut self, from_wow: [f32; 3], to_wow: [f32; 2]) -> Option<f32> {
+        use bevy::ecs::system::RunSystemOnce;
+        let from = benilla_assets::coords::wow_to_bevy(from_wow);
+        let delta = Vec3::new(-(to_wow[1] - from_wow[1]), 0.0, -(to_wow[0] - from_wow[0]));
+        let cap = self.capsule.clone();
+        let out = self
+            .app
+            .world_mut()
+            .run_system_once(
+                move |world: benilla_world::collision::WorldCollision<'_, '_>| {
+                    let half_h = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
+                    grounded_step(
+                        &world,
+                        &cap,
+                        from + half_h,
+                        delta,
+                        std::time::Duration::from_secs(1),
+                        Support {
+                            rise: super::CREATURE_STEP_UP_HEIGHT,
+                            ..Support::default()
+                        },
+                    )
+                },
+            )
+            .expect("mover creature ground step");
+        (!out.unsupported.is_some()).then(|| {
+            benilla_assets::coords::bevy_to_wow(Vec3::new(
+                0.0,
+                out.center.y - CAPSULE_HEIGHT * 0.5,
+                0.0,
+            ))[2]
+        })
+    }
+
     /// 推进一帧。`dir_wow` 为 WoW 水平朝向（未归一化亦可），`water_floor_wow` 为液体表面高度。
     pub fn step(
         &mut self,

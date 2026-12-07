@@ -8,12 +8,14 @@
 //! `<AFK>`/`<DND>`/`<GM>` tag token and the same language-name table. The combat log never arrives
 //! as wire chat in 1.12, so an unmapped type byte is dropped, exactly as the app's router does.
 
+use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 
 use benilla_protocol::messages::{
     channel_notice as notice_byte, chat_tag, ChannelNoticeTail, ChannelNotify, ChatMessage,
+    ObjectFields,
 };
-use benilla_ui::script::ScriptValue;
+use benilla_ui::script::{ScriptValue, UiScript};
 
 use crate::net;
 
@@ -394,6 +396,40 @@ fn language_name(id: u32) -> &'static str {
         33 => "Gutterspeak",
         _ => "",
     }
+}
+
+/// The faction tongue `GetDefaultLanguage()` answers: Alliance races speak Common, Horde Orcish,
+/// the same names [`language_name`] gives those ids. The stock `ChatFrame.lua:1442` suppresses the
+/// `[Common]`/`[Orcish]` header when arg3 equals `this.defaultLanguage`, so the VM has to hear
+/// the same name the wire lines carry.
+fn default_language(race: u8) -> Option<&'static str> {
+    match race {
+        1 | 3 | 4 | 7 => Some("Common"),
+        2 | 5 | 6 | 8 => Some("Orcish"),
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// The race whose tongue was last pushed into this VM; `None` after a fresh load.
+    static PUSHED_LANGUAGE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// Push `GetDefaultLanguage()`'s answer on a race change, before the tick fires the wire lines
+/// that read `this.defaultLanguage`. Unknown races push the reference's zero-value `None`.
+pub(crate) fn feed_default_language(script: &mut UiScript, own: &ObjectFields) {
+    let race = own.unit_race().unwrap_or(0);
+    PUSHED_LANGUAGE.with(|c| {
+        if c.get() != Some(race) {
+            c.set(Some(race));
+            script.set_default_language(default_language(race).map(str::to_string));
+        }
+    });
+}
+
+/// A new VM has no `defaultLanguage`; its first feed pushes one in.
+pub(crate) fn reset_default_language() {
+    PUSHED_LANGUAGE.with(|c| c.set(None));
 }
 
 /// Queue one wire line for the VM. Runs on the network thread: the name resolution reads the

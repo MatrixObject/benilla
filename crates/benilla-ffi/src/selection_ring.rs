@@ -136,6 +136,22 @@ pub(crate) fn template_of(
     factions?.template(f.unit_faction_template()?).copied()
 }
 
+/// The player's own template with the character's team folded in. Every 1.12 player carries
+/// template 35 "Friendly" (group 0, enemy 0), so the bare comparator reads every Alliance NPC as
+/// Neutral and plates the whole town; the client masks a player by race team (Alliance `0x2` /
+/// Horde `0x4`) and treats the Monster group (`0x8`) as hostile, which is what this restores.
+pub(crate) fn own_template(
+    factions: Option<&FactionCatalog>,
+    own: &ObjectFields,
+) -> Option<FactionTemplate> {
+    let mut t = template_of(factions, own)?;
+    let race = (own.unit_bytes_0().unwrap_or(0) & 0xff) as u8;
+    let alliance = matches!(race, 1 | 3 | 4 | 7 | 11 | 22);
+    t.group_mask = if alliance { 0x2 } else { 0x4 };
+    t.enemy_group_mask = 0x8 | if alliance { 0x4 } else { 0x2 };
+    Some(t)
+}
+
 /// `0x606640` alone: the target's reaction toward us as its rank, Neutral when a template or the
 /// catalog is missing.
 fn ring_rank(factions: Option<&FactionCatalog>, target: &ObjectFields, own: &ObjectFields) -> u8 {
@@ -150,7 +166,8 @@ fn reaction(
     b: &ObjectFields,
 ) -> Option<Reaction> {
     let t = template_of(factions, a)?;
-    let o = template_of(factions, b)?;
+    // `b` is always the player's own fields here: fold its race team in before the comparator.
+    let o = own_template(factions, b)?;
     Some(t.reaction_toward(&o))
 }
 
@@ -345,7 +362,16 @@ pub extern "C" fn bn_selection_ring(world: *mut BnWorld, out: *mut BnSelectionRi
     // feet: benilla clamps a creature's translation before its ring sees it, and a ring left on
     // the wire's seat floats above a body whose Z hangs, or sinks into a slope under one that
     // sits low.
-    let pose = net::ui_unit_pose(guid).unwrap_or(unit.pos);
+    // The mover owns the player's feet: the wire snapshot lags the local body by the whole
+    // distance walked, so a self-targeted ring left on it stays behind the character.
+    let self_guid = net::ui_self_guid();
+    let pose = if self_guid != 0 && guid == self_guid {
+        crate::player::ui_pos(w as *mut BnWorld)
+            .or_else(|| net::ui_unit_pose(guid))
+            .unwrap_or(unit.pos)
+    } else {
+        net::ui_unit_pose(guid).unwrap_or(unit.pos)
+    };
     let feet = match (unit.kind, w.player.as_ref()) {
         (3, Some(p)) => crate::player::clamped_feet(p, pose),
         _ => pose,

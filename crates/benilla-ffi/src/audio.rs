@@ -129,6 +129,8 @@ impl Default for Tick {
 enum Request {
     /// `PlaySound("name")`: a kit name, a number's decimal spelling included.
     SoundKit(String),
+    /// A `SoundEntries` kit by id (spell/melee kits), already attenuated by distance.
+    KitSound { kit: u32, amp: f32 },
     /// `PlaySoundFile("path")`: a file, no kit.
     SoundFile(String),
     /// `PlayMusic("path")`.
@@ -241,6 +243,24 @@ pub(crate) fn play_kit(name: &str) {
             inner.requests.pop_front();
         }
         inner.requests.push_back(Request::SoundKit(name.to_owned()));
+    }
+    sh.wake.notify_all();
+}
+
+/// A game-thread kit ring by `SoundEntries` id: the spell kits' field-13 sound and the melee
+/// swing/foot-fall kits. `amp` is the caller's distance attenuation (0..1); the SFX gain and
+/// the kit's own volume are applied here.
+pub(crate) fn play_kit_sound(kit: u32, amp: f32) {
+    if kit == 0 || amp <= 0.0 {
+        return;
+    }
+    let sh = shared();
+    {
+        let mut inner = lock(&sh);
+        if inner.requests.len() >= REQUEST_CAP {
+            inner.requests.pop_front();
+        }
+        inner.requests.push_back(Request::KitSound { kit, amp });
     }
     sh.wake.notify_all();
 }
@@ -444,6 +464,19 @@ fn say(line: impl std::fmt::Display) {
     net::note(line);
 }
 
+/// Temporary probe: the DLL's stderr is detached from the host log, so audio diagnostics go to
+/// `%TEMP%\bn_audio.log` while the lane is being brought up.
+pub(crate) fn probe_line(line: impl std::fmt::Display) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("bn_audio.log"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// A weighted pick's remaining pool, `0x45bb70`'s per-kit variation state.
 struct PickState {
     weights: Vec<u32>,
@@ -643,6 +676,7 @@ impl Engine {
     fn request(&mut self, r: Request, now: f64) {
         match r {
             Request::SoundKit(name) => self.play_kit(&name),
+            Request::KitSound { kit, amp } => self.play_kit_sound(kit, amp),
             Request::SoundFile(path) => self.play_file(&path),
             Request::PlayMusic(path) => self.set_lua_music(Some(&path), now),
             Request::StopMusic => self.set_lua_music(None, now),
@@ -997,6 +1031,27 @@ impl Engine {
             .get(kit_id)
             .is_some_and(|k| k.flags & LOOPING != 0);
         let amp = self.vol.amp(Channel::Sfx) * kit_vol;
+        match self.sfx_data(&path, amp, looping) {
+            Ok(data) => {
+                let _ = self.manager.play(data);
+            }
+            Err(e) => {
+                self.unplayable(&path, e);
+            }
+        }
+    }
+
+    /// A one-shot by `SoundEntries` id at the SFX gain, `scale` carrying the distance falloff.
+    fn play_kit_sound(&mut self, kit_id: u32, scale: f32) {
+        let Some((path, kit_vol)) = self.pick_stream(kit_id) else {
+            return;
+        };
+        // The reference loops buildup/hold kits and reaps them at the effect's end; the game
+        // thread has no stop lane yet, so a looping kit plays one pass rather than forever.
+        let looping = false;
+        let amp = self.vol.amp(Channel::Sfx) * kit_vol * scale;
+        say(format!("audio: kit {kit_id} amp {scale:.2} -> {path}"));
+        probe_line(format!("kit {kit_id} amp {scale:.2} -> {path}"));
         match self.sfx_data(&path, amp, looping) {
             Ok(data) => {
                 let _ = self.manager.play(data);

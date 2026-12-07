@@ -1979,6 +1979,10 @@ pub struct Player {
     /// The walk toggle's state, `None` until a `ToggleRun()` binding sets it.
     ui_walk: Option<bool>,
     tiles: HashMap<(i32, i32), TileCol>,
+    /// Tiles a net unit stands in but the body does not: their WMO floor set is
+    /// folded early so a unit across a tile boundary lands on the pavement it
+    /// stands on instead of the wire Z (see `bn_collision_focus`).
+    focus_tiles: Vec<(i32, i32)>,
     /// Doodad collision hulls, parsed once per model path (`None` = the model
     /// ships no hull, like grass or a canopy).
     hulls: HashMap<String, Option<benilla_formats::CollisionMesh>>,
@@ -2115,6 +2119,7 @@ impl Player {
             land_left_s: 0.0,
             ui_walk: None,
             tiles: HashMap::new(),
+            focus_tiles: Vec::new(),
             hulls: HashMap::new(),
             missing: Vec::new(),
             snap_pending: false,
@@ -2762,6 +2767,45 @@ impl Player {
             if start.elapsed() >= std::time::Duration::from_millis(2) {
                 break;
             }
+        }
+    }
+
+    /// Fold the floor set of a tile a net unit stands in but the body does not.
+    /// Such a tile is never the player's own, so its WMO floors would wait for
+    /// the body to walk into it and the unit would hang on the wire Z until
+    /// then; one 1 ms slice per tick lets it land wherever it stands.
+    fn fold_focus_tiles(
+        &mut self,
+        chain: &mut Option<benilla_formats::Chain>,
+        cache: &mut HashMap<String, benilla_formats::CollisionMesh>,
+    ) {
+        if self.focus_tiles.is_empty() {
+            return;
+        }
+        let Some(chain) = chain.as_mut() else { return };
+        let mut fi = 0;
+        while fi < self.focus_tiles.len() {
+            let key = self.focus_tiles[fi];
+            let Some(ft) = self.tiles.get_mut(&key) else {
+                self.focus_tiles.swap_remove(fi);
+                continue;
+            };
+            if ft.wmo_inst >= ft.wmos.len() {
+                self.focus_tiles.swap_remove(fi);
+                continue;
+            }
+            build_wmo_collision_step(
+                ft,
+                key.0,
+                key.1,
+                chain,
+                cache,
+                std::time::Duration::from_millis(1),
+            );
+            if ft.wmo_inst >= ft.wmos.len() {
+                self.focus_tiles.swap_remove(fi);
+            }
+            break;
         }
     }
 
@@ -6683,6 +6727,7 @@ pub extern "C" fn bn_player_tick(world: *mut BnWorld, dt: f32, out: *mut BnPlaye
     p.ensure_tiles(&w.archives);
     let t1 = std::time::Instant::now();
     p.ensure_wmo(&mut w.chain, &mut w.wmo_collision);
+    p.fold_focus_tiles(&mut w.chain, &mut w.wmo_collision);
     let t2 = std::time::Instant::now();
     p.sync_gameobjects(&mut w.chain, &mut w.wmo_collision, &go_items);
     let t3 = std::time::Instant::now();
@@ -7055,6 +7100,29 @@ pub extern "C" fn bn_ground_clamp_z(world: *const BnWorld, x: f32, y: f32, seat_
     checked_ground_clamp(world, x, y, seat_z, 1.0 / 36.0)
 }
 
+/// Ask the collision fold to take the tile under (x, y) even though the body is
+/// not standing in it. A net unit on the far side of a tile boundary otherwise
+/// waits for the player to walk over there before its floor exists, so it hangs
+/// on the wire Z until then. One tile is folded per tick, on a 1 ms slice.
+#[no_mangle]
+pub extern "C" fn bn_collision_focus(world: *mut BnWorld, x: f32, y: f32) -> u32 {
+    if world.is_null() || !x.is_finite() || !y.is_finite() {
+        return 0;
+    }
+    let w = unsafe { &mut *world };
+    let Some(p) = w.player.as_mut() else {
+        return 0;
+    };
+    let key = Player::tile_of(x, y);
+    if !p.focus_tiles.contains(&key) {
+        if p.focus_tiles.len() >= 8 {
+            p.focus_tiles.remove(0);
+        }
+        p.focus_tiles.push(key);
+    }
+    p.focus_tiles.len() as u32
+}
+
 // Spawn takes the creature step-up once; idle casts retain the reference's 1/36 yd band.
 #[no_mangle]
 pub extern "C" fn bn_ground_clamp_spawn_z(
@@ -7064,6 +7132,33 @@ pub extern "C" fn bn_ground_clamp_spawn_z(
     seat_z: f32,
 ) -> f32 {
     checked_ground_clamp(world, x, y, seat_z, CREATURE_STEP_UP_HEIGHT)
+}
+
+/// The continuing-walk arm of `ground_clamp_creatures`: sweep from the feet
+/// already displayed, keep the server's XZ, and take only the resolved floor Z.
+#[no_mangle]
+pub extern "C" fn bn_ground_step_z(
+    world: *mut BnWorld,
+    from_x: f32,
+    from_y: f32,
+    from_z: f32,
+    to_x: f32,
+    to_y: f32,
+) -> f32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NAV);
+    if world.is_null()
+        || ![from_x, from_y, from_z, to_x, to_y]
+            .into_iter()
+            .all(f32::is_finite)
+    {
+        return f32::NAN;
+    }
+    let w = unsafe { &mut *world };
+    w.player
+        .as_mut()
+        .filter(|p| !p.floors_folding(to_x, to_y))
+        .and_then(|p| p.mover.ground_step_z([from_x, from_y, from_z], [to_x, to_y]))
+        .unwrap_or(f32::NAN)
 }
 
 fn checked_ground_clamp(world: *const BnWorld, x: f32, y: f32, seat_z: f32, up_band: f32) -> f32 {

@@ -31,15 +31,36 @@ pub(super) fn flush_templates(session: &mut WorldSession, sh: &Shared) {
     }
 }
 
-pub(super) fn insert_template(sh: &Shared, entry: u32, type_id: u32, data: &[i32; 24]) {
+pub(super) fn insert_template(
+    sh: &Shared,
+    entry: u32,
+    type_id: u32,
+    data: &[i32; 24],
+    name: String,
+) {
     let lock_id = lock_slot(type_id)
         .and_then(|slot| data.get(slot))
         .map(|&v| v.max(0) as u32)
         .unwrap_or(0);
+    // A readable plaque's page chain starts at `data[0]` (`GAMEOBJECT_TYPE_TEXT`); the
+    // reference reads it from the template, never from a page packet.
+    let page_id = if type_id == super::GO_TYPE_TEXT {
+        data.first().copied().unwrap_or(0).max(0) as u32
+    } else {
+        0
+    };
     sh.go_templates
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(entry, lock_id);
+        .insert(
+            entry,
+            super::GoTemplate {
+                lock_id,
+                type_id,
+                page_id,
+                name,
+            },
+        );
 }
 
 pub(super) fn action(sh: &Shared, fields: &ObjectFields, guid: u64) -> (Cmd, u32) {
@@ -52,7 +73,7 @@ pub(super) fn action(sh: &Shared, fields: &ObjectFields, guid: u64) -> (Cmd, u32
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&entry)
-        .copied()
+        .map(|t| t.lock_id)
     else {
         return use_object();
     };

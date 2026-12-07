@@ -44,7 +44,7 @@ use glam::Vec2;
 
 use crate::creature::{catalog, m2_path};
 use crate::net;
-use crate::selection_ring::{factions, template_of};
+use crate::selection_ring::{factions, own_template, template_of};
 use crate::smart_rect::{Seat, SmartBucket};
 use crate::ui_font;
 use crate::BnWorld;
@@ -82,6 +82,38 @@ thread_local! {
 #[no_mangle]
 pub extern "C" fn bn_host_nameplates(on: u32) {
     HOST_PAINTS.with(|c| c.set(on != 0));
+}
+
+/// How many plates the last `drive` seated. The host polls this to pick its repaint cadence:
+/// the plates are unnamed rows the dump's animation fingerprint deliberately ignores.
+static LIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The guids the last `drive` gave a 2D plate, one per line, so the host's 3D name pass can skip
+/// a unit whose name and health bar the plate already carries.
+static PLATE_GUIDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+#[no_mangle]
+pub extern "C" fn bn_nameplate_guids(buf: *mut u8, cap: u32) -> u32 {
+    if buf.is_null() || cap == 0 {
+        return 0;
+    }
+    let guids = PLATE_GUIDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    for guid in guids.iter() {
+        text.push_str(&format!("{guid}\n"));
+    }
+    let out = text.as_bytes();
+    let n = out.len().min(cap as usize - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(out.as_ptr(), buf, n);
+        *buf.add(n) = 0;
+    }
+    n as u32
+}
+
+#[no_mangle]
+pub extern "C" fn bn_nameplate_count() -> u32 {
+    LIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// 20 yd, hardcoded in the reference.
 const MAX_DIST_SQ: f32 = 20.0 * 20.0;
@@ -344,7 +376,7 @@ fn overhead_height(world: &mut BnWorld, display_id: u32, mounted: bool) -> f32 {
 /// player-unit arm (`0x606b7f`) refuses only at a friendly reaction, so a neutral unit is on the
 /// enemy side of the plates. See the module header for what the reduction drops.
 fn is_enemy(factions: Option<&FactionCatalog>, target: &ObjectFields, own: &ObjectFields) -> bool {
-    let (Some(t), Some(p)) = (template_of(factions, target), template_of(factions, own)) else {
+    let (Some(t), Some(p)) = (template_of(factions, target), own_template(factions, own)) else {
         return false;
     };
     p.reaction_toward(&t) != Reaction::Friendly
@@ -365,7 +397,7 @@ fn plate_is_friendly(
 /// either side has no template row.
 fn plate_rank(factions: Option<&FactionCatalog>, target: &ObjectFields, own: &ObjectFields) -> u8 {
     template_of(factions, target)
-        .zip(template_of(factions, own))
+        .zip(own_template(factions, own))
         .map_or(Reaction::Neutral, |(t, p)| t.reaction_toward(&p)) as u8
 }
 
@@ -421,11 +453,12 @@ struct Cand {
 
 /// Every UI tick: gate the units, seat each plate, and hand the result to the widget layer.
 pub(crate) fn drive(world: *mut BnWorld, script: &mut UiScript) {
-    // The host owns the overhead names (its 3D cards): retire the stock plate/name widgets,
-    // which the 1.12 build cannot dedupe (there is no `bn_nameplate_guids` export), so the
-    // player would otherwise see both names over the same head.
+    // The host owns the overhead names (its 3D cards): retire the stock plate/name widgets. The
+    // 2D plates stay live otherwise, and `bn_nameplate_guids` lets the host skip its 3D card on
+    // a unit whose name and health bar the plate already carries.
     if HOST_PAINTS.with(|c| c.get()) {
         script.retire_nameplates();
+        LIVE.store(0, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     // SAFETY: the caller hands over the handle it holds on this thread, and the game thread owns
@@ -436,7 +469,6 @@ pub(crate) fn drive(world: *mut BnWorld, script: &mut UiScript) {
     };
     // Both switches off admits nobody to `0x60f600`'s category test, so no plate is built; the pass
     // still runs, because the target's name (`0x6070a0`) does not depend on them.
-    let mode = fold_bits(script);
     let (Some(cam), Some(self_guid), Some(own)) = (
         world.player.as_ref().map(|p| p.camera()),
         (net::ui_self_guid() != 0).then_some(net::ui_self_guid()),
@@ -510,39 +542,58 @@ pub(crate) fn drive(world: *mut BnWorld, script: &mut UiScript) {
         if f.unit_flags() & (1 << 25) != 0 {
             continue;
         }
-        let friendly = plate_is_friendly(cats.as_deref(), f, &own);
-        let category_admits = friendly && mode.friends || !friendly && mode.enemies;
-        // `0x6070a0`'s target leg, which comes after its plate test: a target whose side carries
-        // plates already has its name on one, and the other side's target gets the name alone.
-        let name_only = selection != 0 && guid == selection && !category_admits;
-        if !category_admits && !name_only {
+        // Only the hostile side carries a 2D plate: the plate is the health bar, and the friendly
+        // side reads its names through the host's 3D overhead text. "Hostile side" is the
+        // reference's CanAttack reduction - neutral is attackable, so it keeps its plate. When
+        // either FactionTemplate row is missing the side cannot be told apart; keep the plate
+        // rather than dropping every plate on a data gap.
+        let enemy = match (
+            template_of(cats.as_deref(), f),
+            crate::selection_ring::own_template(cats.as_deref(), &own),
+        ) {
+            (Some(t), Some(p)) => p.reaction_toward(&t) != Reaction::Friendly,
+            _ => false,
+        };
+        // The category CVars are not consulted: this client registers both at "0" and has no
+        // working options panel, so gating on them removed every plate.
+        if !enemy {
             continue;
         }
+        // A critter (`CreatureType` 8: deer, rabbits) is not attackable, so no health bar rides it.
+        if unit.kind == 3 {
+            let entry = f
+                .raw_fields()
+                .find(|(i, _)| *i == 3)
+                .map(|(_, v)| v)
+                .unwrap_or(0);
+            if net::ui_creature(entry).is_some_and(|t| t.creature_type == 8) {
+                continue;
+            }
+        }
+        // The friendly names ride the host's 3D cards, so no name-only plate exists here.
+        let name_only = false;
         let feet = net::ui_unit_pose(guid).unwrap_or(unit.pos);
-        if !name_only {
-            // `0x60f600`'s legs the name does not share (`0x6070a0` tests none of them): health,
-            // ghost, the 20 yd range, the created-by rule and the enemy-dead test.
-            if f.unit_health().unwrap_or(0) == 0 || f.unit_is_ghost_visual() {
-                continue;
-            }
-            let d = [
-                feet[0] - self_pos[0],
-                feet[1] - self_pos[1],
-                feet[2] - self_pos[2],
-            ];
-            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > MAX_DIST_SQ {
-                continue;
-            }
-            // A CREATEDBY owner, no SUMMONEDBY owner and flags bit 9 (`0x200`): no plate in either
-            // category (`0x60f70b`-`0x60f72d`); the bit's 1.12 name is unknown.
-            if f.unit_created_by().is_some_and(|g| g != 0)
-                && f.unit_summoned_by().is_none_or(|g| g == 0)
-                && f.unit_flags() & 0x200 != 0
-            {
-                continue;
-            }
-            // Only on the hostile side, a dead-looking unit has no plate (`0x60f733`).
-            if !friendly && f.unit_reads_dead() {
+        {
+            // `0x60f600`'s legs: health, ghost, the 20 yd range, the created-by rule and the
+            // enemy-dead test.
+            let dropped = f.unit_health().unwrap_or(0) == 0
+                || f.unit_is_ghost_visual()
+                || {
+                    let d = [
+                        feet[0] - self_pos[0],
+                        feet[1] - self_pos[1],
+                        feet[2] - self_pos[2],
+                    ];
+                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > MAX_DIST_SQ
+                }
+                // A CREATEDBY owner, no SUMMONEDBY owner and flags bit 9 (`0x200`): no plate
+                // (`0x60f70b`-`0x60f72d`); the bit's 1.12 name is unknown.
+                || (f.unit_created_by().is_some_and(|g| g != 0)
+                    && f.unit_summoned_by().is_none_or(|g| g == 0)
+                    && f.unit_flags() & 0x200 != 0)
+                // Only on the hostile side, a dead-looking unit has no plate (`0x60f733`).
+                || f.unit_reads_dead();
+            if dropped {
                 continue;
             }
         }
@@ -655,6 +706,14 @@ pub(crate) fn drive(world: *mut BnWorld, script: &mut UiScript) {
 
     // The widget layer rewrites the static anchors only when this moves, so an addon's own
     // re-anchoring survives between resizes.
+    LIVE.store(states.len() as u32, std::sync::atomic::Ordering::Relaxed);
+    // The guids behind those plates, so the host can leave their overhead name to the 2D plate
+    // and not draw a second 3D one on top of the health bar.
+    {
+        let mut guids = PLATE_GUIDS.lock().unwrap_or_else(|e| e.into_inner());
+        guids.clear();
+        guids.extend(states.iter().map(|s| s.key));
+    }
     script.sync_nameplates(
         PlateGeometry {
             width: pw / view.seam,

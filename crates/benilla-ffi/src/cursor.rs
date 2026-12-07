@@ -340,7 +340,7 @@ fn can_interact(target: &ObjectFields, own: &ObjectFields) -> bool {
     }
     let (Some(t), Some(p)) = (
         ui_feed::faction_template(target),
-        ui_feed::faction_template(own),
+        ui_feed::player_template(own),
     ) else {
         return true;
     };
