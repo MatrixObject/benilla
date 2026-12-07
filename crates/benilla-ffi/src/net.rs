@@ -1001,6 +1001,166 @@ impl BnNetTrade {
     }
 }
 
+/// One owed duel line: a `GlobalStrings` key, or a line the client composes itself.
+#[derive(Clone)]
+pub(crate) enum DuelLine {
+    /// A message-catalog key (`ERR_DUEL_REQUESTED`, `ERR_DUEL_CANCELLED`).
+    Key(&'static str),
+    /// `DUEL_COUNTDOWN` ("Duel starting: %d").
+    Countdown(u32),
+    /// `DUEL_WINNER_RETREAT`/`DUEL_WINNER_KNOCKOUT`, always filled winner then loser.
+    Winner {
+        fled: bool,
+        winner: String,
+        loser: String,
+    },
+}
+
+/// The duel session (`SMSG_DUEL_*`), read by the UI feed which fires the events on its edges.
+#[derive(Clone, Default)]
+pub(crate) struct BnNetDuel {
+    /// The duel flag's guid, `0` when no duel.
+    pub arbiter: u64,
+    /// The challenger whose `DUEL_REQUESTED` popup is still owed a name.
+    pub challenger: u64,
+    pub out_of_bounds: bool,
+    /// The countdown's remaining seconds and its next tick; `None` outside a countdown.
+    countdown: Option<(u32, std::time::Instant)>,
+    /// The lines the handlers owe the UI tick.
+    lines: VecDeque<DuelLine>,
+    /// Our own challenge's inline accept (`0x4d4830`), owed as `CMSG_DUEL_ACCEPTED`.
+    pub accept_owed: bool,
+    /// An ignored challenger's refusal, owed as `CMSG_DUEL_CANCELLED`.
+    pub cancel_owed: bool,
+}
+
+/// What the feed answers the challenge with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DuelAnswer {
+    Accept(u64),
+    Cancel(u64),
+}
+
+/// The duel session, cloned.
+pub(crate) fn ui_duel() -> BnNetDuel {
+    shared()
+        .duel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// The lines the duel handlers raised.
+pub(crate) fn take_duel_lines() -> Vec<DuelLine> {
+    shared()
+        .duel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lines
+        .drain(..)
+        .collect()
+}
+
+/// The one accept or refusal owed to the wire, taken once.
+pub(crate) fn take_duel_answer() -> Option<DuelAnswer> {
+    let mut d = shared().duel.lock().unwrap_or_else(|e| e.into_inner());
+    if d.accept_owed {
+        d.accept_owed = false;
+        return Some(DuelAnswer::Accept(d.arbiter));
+    }
+    if d.cancel_owed {
+        d.cancel_owed = false;
+        return Some(DuelAnswer::Cancel(d.arbiter));
+    }
+    None
+}
+
+/// Clear the challenger once its name has resolved and `DUEL_REQUESTED` has fired.
+pub(crate) fn clear_duel_challenger() {
+    shared()
+        .duel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .challenger = 0;
+}
+
+/// A countdown tick that has come due, one second apart after the arrival line.
+pub(crate) fn take_duel_countdown_tick() -> Option<u32> {
+    let mut d = shared().duel.lock().unwrap_or_else(|e| e.into_inner());
+    let (remaining, next) = d.countdown.as_mut()?;
+    if *remaining == 0 {
+        d.countdown = None;
+        return None;
+    }
+    if std::time::Instant::now() < *next {
+        return None;
+    }
+    let seconds = *remaining;
+    *remaining -= 1;
+    *next += std::time::Duration::from_secs(1);
+    if *remaining == 0 {
+        d.countdown = None;
+    }
+    Some(seconds)
+}
+
+/// The duel dies with the world session, silently (`Player::DuelComplete(DUEL_FLED)` on logout).
+fn clear_duel(sh: &Shared) {
+    *sh.duel.lock().unwrap_or_else(|e| e.into_inner()) = BnNetDuel::default();
+}
+
+/// `SMSG_DUEL_REQUESTED`: ours auto-accepts and shows the "you requested" line; anyone else's
+/// holds the popup, or is refused outright when ignored.
+fn on_duel_requested(arbiter: u64, challenger: u64, sh: &Shared) {
+    let own = sh.self_guid.load(Ordering::SeqCst);
+    let ignored = sh
+        .ignored
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&challenger);
+    let mut d = sh.duel.lock().unwrap_or_else(|e| e.into_inner());
+    d.arbiter = arbiter;
+    if ignored {
+        d.cancel_owed = true;
+        return;
+    }
+    if challenger == own {
+        d.lines.push_back(DuelLine::Key("ERR_DUEL_REQUESTED"));
+        d.accept_owed = true;
+    } else {
+        d.challenger = challenger;
+    }
+}
+
+/// `SMSG_DUEL_COMPLETE`: the arbiter clears; an unstarted end owes "Duel cancelled.".
+fn on_duel_complete(started: bool, sh: &Shared) {
+    let mut d = sh.duel.lock().unwrap_or_else(|e| e.into_inner());
+    d.countdown = None;
+    if d.arbiter == 0 {
+        return;
+    }
+    d.arbiter = 0;
+    d.challenger = 0;
+    d.out_of_bounds = false;
+    if !started {
+        d.lines.push_back(DuelLine::Key("ERR_DUEL_CANCELLED"));
+    }
+}
+
+/// `SMSG_DUEL_COUNTDOWN`: the arrival line, then one a second in the feed.
+fn on_duel_countdown(seconds: u32, sh: &Shared) {
+    let mut d = sh.duel.lock().unwrap_or_else(|e| e.into_inner());
+    if seconds == 0 {
+        d.countdown = None;
+        return;
+    }
+    d.lines.push_back(DuelLine::Countdown(seconds));
+    d.countdown = Some((
+        seconds.saturating_sub(1),
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+    ));
+}
+
 /// One tracked object: its descriptor snapshot plus the last known position.
 struct UnitRec {
     kind: u8,
@@ -1674,6 +1834,14 @@ pub(crate) enum Cmd {
     TradeSetGold {
         copper: u32,
     },
+    /// `CMSG_DUEL_ACCEPTED`, echoing the arbiter guid.
+    DuelAccept {
+        arbiter: u64,
+    },
+    /// `CMSG_DUEL_CANCELLED`, echoing the arbiter guid (decline, cancel or forfeit).
+    DuelCancel {
+        arbiter: u64,
+    },
     /// `CMSG_INSPECT`: inspect a player's public equipment view.
     Inspect(u64),
     FriendListRequest,
@@ -1952,6 +2120,8 @@ struct Shared {
     party: Mutex<BnNetParty>,
     /// The player trade's session (`SMSG_TRADE_STATUS`/`_EXTENDED`), read by the UI feed.
     trade: Mutex<BnNetTrade>,
+    /// The duel session (`SMSG_DUEL_*`).
+    duel: Mutex<BnNetDuel>,
     /// The open vendor/shop window (`SMSG_LIST_INVENTORY`.. closed).
     vendor: Mutex<BnNetVendor>,
     /// `SMSG_SHOW_BANK`'s banker, cleared when the stock bank frame closes.
@@ -2259,6 +2429,7 @@ fn shared() -> &'static Shared {
         giver: Mutex::new(BnNetGiver::default()),
         party: Mutex::new(BnNetParty::default()),
         trade: Mutex::new(BnNetTrade::default()),
+        duel: Mutex::new(BnNetDuel::default()),
         vendor: Mutex::new(BnNetVendor::default()),
         banker: Mutex::new(None),
         bank_errors: Mutex::new(VecDeque::new()),
@@ -4276,6 +4447,7 @@ fn worker(
                 sh.self_guid.store(guid, Ordering::SeqCst);
                 clear_bank(sh);
                 clear_trade(sh);
+                clear_duel(sh);
                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 sh.go_templates
                     .lock()
@@ -4319,11 +4491,13 @@ fn worker(
                             WorldExit::Closed => {
                                 clear_bank(sh);
                                 clear_trade(sh);
+                                clear_duel(sh);
                                 return;
                             }
                             WorldExit::LoginRefused(result) => {
                                 clear_bank(sh);
                                 clear_trade(sh);
+                                clear_duel(sh);
                                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -4359,6 +4533,7 @@ fn worker(
                             WorldExit::LoggedOut => {
                                 clear_bank(sh);
                                 clear_trade(sh);
+                                clear_duel(sh);
                                 *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 // The parked character's pose belongs to its session:
@@ -5272,6 +5447,22 @@ fn run_world(
                         &benilla_protocol::messages::set_trade_gold(copper),
                     ) {
                         sh.event(format!("error|trade|{e}"));
+                    }
+                }
+                Ok(Cmd::DuelAccept { arbiter }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_DUEL_ACCEPTED,
+                        &benilla_protocol::messages::duel_accepted(arbiter),
+                    ) {
+                        sh.event(format!("error|duel|{e}"));
+                    }
+                }
+                Ok(Cmd::DuelCancel { arbiter }) => {
+                    if let Err(e) = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_DUEL_CANCELLED,
+                        &benilla_protocol::messages::duel_cancelled(arbiter),
+                    ) {
+                        sh.event(format!("error|duel|{e}"));
                     }
                 }
                 Ok(Cmd::Inspect(guid)) => {
@@ -7296,6 +7487,41 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
         // per-slot events.
         ServerPacket::TradeStatus { status } => on_trade_status(*status, sh),
         ServerPacket::TradeStatusExtended { state } => on_trade_extended(state, sh),
+        // The duel family: the challenge popup, the 1-second countdown, the bounds events and the
+        // outcome line (`benilla-app/src/ui_duel.rs`).
+        ServerPacket::DuelRequested {
+            arbiter,
+            challenger,
+        } => on_duel_requested(*arbiter, *challenger, sh),
+        ServerPacket::DuelOutOfBounds => {
+            sh.duel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .out_of_bounds = true;
+        }
+        ServerPacket::DuelInBounds => {
+            sh.duel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .out_of_bounds = false;
+        }
+        ServerPacket::DuelComplete { started } => on_duel_complete(*started, sh),
+        ServerPacket::DuelWinner {
+            fled,
+            winner,
+            loser,
+        } => {
+            sh.duel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lines
+                .push_back(DuelLine::Winner {
+                    fled: *fled,
+                    winner: winner.clone(),
+                    loser: loser.clone(),
+                });
+        }
+        ServerPacket::DuelCountdown { seconds } => on_duel_countdown(*seconds, sh),
         // Questgiver window. The gossip menu is the VM's own (`gossip_vm`): it latches open on this
         // packet, queries the greeting it lacks, and shows the stock `GossipFrame` once the text
         // lands — the reference's `0x4e26e0`. The `BnNetGiver` snapshot keeps feeding the host's
@@ -9554,6 +9780,7 @@ pub extern "C" fn bn_net_units_clear() -> u32 {
     let sh = shared();
     clear_bank(sh);
     clear_trade(sh);
+    clear_duel(sh);
     sh.units.lock().unwrap_or_else(|e| e.into_inner()).clear();
     clear_self_ride();
     *sh.player.lock().unwrap_or_else(|e| e.into_inner()) = None;

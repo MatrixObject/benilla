@@ -25,15 +25,16 @@ use benilla_protocol::messages::{
 };
 
 use crate::net::find_equip_slot;
+use benilla_ui::messages::{by_key, MsgKind};
 use benilla_ui::script::{
     ActionSlot, ActionState, AuraState, BankBagSlots, BankState, BindingInput, ChatSend,
-    ContainerSlot, ContainerState, ContainerUse, DeathAction, DeathUiState, EnchantView, FiredInput,
-    HeldInput, InspectView, InvSlotView, InventorySlots, LootRow, LootState, MerchantItem,
-    MerchantState, NearestMode, PartyMemberInfo, PartyRequest, PartyState, PlayerRecord,
-    QuestAction, QuestPanel, QuestState, ScriptCall, ScriptValue, SelectionRequest, SessionRequest,
-    ShapeshiftFormView, SpellBookState, SpellSlotView, SpellTabView, TradeSideState, TradeSlotItem,
-    TradeState, UiScript, UnitBase, UnitCombatStats, UnitGuids, UnitReach, UnitState,
-    UnitTokenParse, UseArm, UseFork, VmKind, WornDisplay, EQUIPMENT_BAG,
+    ContainerSlot, ContainerState, ContainerUse, DeathAction, DeathUiState, DuelRequest,
+    EnchantView, FiredInput, HeldInput, InspectView, InvSlotView, InventorySlots, LootRow,
+    LootState, MerchantItem, MerchantState, NearestMode, PartyMemberInfo, PartyRequest, PartyState,
+    PlayerRecord, QuestAction, QuestPanel, QuestState, ScriptCall, ScriptValue, SelectionRequest,
+    SessionRequest, ShapeshiftFormView, SpellBookState, SpellSlotView, SpellTabView, TradeSideState,
+    TradeSlotItem, TradeState, UiScript, UnitBase, UnitCombatStats, UnitGuids, UnitReach,
+    UnitState, UnitTokenParse, UseArm, UseFork, VmKind, WornDisplay, EQUIPMENT_BAG,
 };
 
 use crate::item_vm::ItemVm;
@@ -457,6 +458,11 @@ struct Feed {
     trade_their_gold: u32,
     /// Status lines whose `%s` still waits for a name query.
     trade_lines: Vec<net::TradeLine>,
+
+    /// The duel's bounds state last announced (`DUEL_OUTOFBOUNDS`/`DUEL_INBOUNDS`).
+    duel_oob: bool,
+    /// Whether a duel is held, so `DUEL_FINISHED` fires on the arbiter's clear.
+    duel_held: bool,
 }
 
 /// Which binding-held movement axes are down; the world frame's `MoveForwardStart`/`Stop` pair
@@ -565,6 +571,8 @@ impl Feed {
             trade_player_gold: 0,
             trade_their_gold: 0,
             trade_lines: Vec::new(),
+            duel_oob: false,
+            duel_held: false,
         }
     }
 }
@@ -1785,6 +1793,82 @@ impl Feed {
         self.trade_open = open;
     }
 
+    /// Push the duel's lines and events (`benilla-app/src/ui_duel.rs`): the countdown and outcome
+    /// lines go to the chat frame, the challenge popup waits for the challenger's name,
+    /// `DUEL_FINISHED` rides the arbiter's clear, and the bounds pair rides its changes.
+    fn push_duel(&mut self, script: &mut UiScript) {
+        for line in net::take_duel_lines() {
+            match line {
+                net::DuelLine::Key(key) => {
+                    let Some(text) = localized_label(script, key) else {
+                        continue;
+                    };
+                    let event = match by_key(key).map_or(MsgKind::Error, |r| r.kind) {
+                        MsgKind::Chat => "CHAT_MSG_SYSTEM",
+                        MsgKind::Info => "UI_INFO_MESSAGE",
+                        MsgKind::Error => "UI_ERROR_MESSAGE",
+                    };
+                    fire(script, event, vec![ScriptValue::Str(text)]);
+                }
+                net::DuelLine::Countdown(seconds) => {
+                    if let Some(template) = localized_label(script, "DUEL_COUNTDOWN") {
+                        let text = template.replace("%d", &seconds.to_string());
+                        fire(script, "CHAT_MSG_SYSTEM", vec![ScriptValue::Str(text)]);
+                    }
+                }
+                net::DuelLine::Winner {
+                    fled,
+                    winner,
+                    loser,
+                } => {
+                    let key = if fled {
+                        "DUEL_WINNER_RETREAT"
+                    } else {
+                        "DUEL_WINNER_KNOCKOUT"
+                    };
+                    if let Some(template) = localized_label(script, key) {
+                        // The template's `%1$s`/`%2$s` picks the order; always winner then loser.
+                        let text = template
+                            .replace("%1$s", &winner)
+                            .replace("%2$s", &loser);
+                        fire(script, "CHAT_MSG_SYSTEM", vec![ScriptValue::Str(text)]);
+                    }
+                }
+            }
+        }
+        // `DUEL_REQUESTED(name)`, held until the name resolves.
+        let challenger = net::ui_duel().challenger;
+        if challenger != 0 && challenger != net::ui_self_guid() {
+            if let Some(name) = net::ui_name(challenger) {
+                net::clear_duel_challenger();
+                fire(script, "DUEL_REQUESTED", vec![ScriptValue::Str(name)]);
+            } else {
+                let _ = net::send_cmd(Cmd::NameQuery { guid: challenger });
+            }
+        }
+        while let Some(seconds) = net::take_duel_countdown_tick() {
+            if let Some(template) = localized_label(script, "DUEL_COUNTDOWN") {
+                let text = template.replace("%d", &seconds.to_string());
+                fire(script, "CHAT_MSG_SYSTEM", vec![ScriptValue::Str(text)]);
+            }
+        }
+        let duel = net::ui_duel();
+        if self.duel_oob != duel.out_of_bounds {
+            self.duel_oob = duel.out_of_bounds;
+            let event = if self.duel_oob {
+                "DUEL_OUTOFBOUNDS"
+            } else {
+                "DUEL_INBOUNDS"
+            };
+            fire(script, event, Vec::new());
+        }
+        let held = duel.arbiter != 0;
+        if self.duel_held && !held {
+            fire(script, "DUEL_FINISHED", Vec::new());
+        }
+        self.duel_held = held;
+    }
+
     fn push_slow(
         &mut self,
         script: &mut UiScript,
@@ -1962,6 +2046,7 @@ impl Feed {
         // token is `npc` in the reference; here `InitiateTrade` resolves its own token, so only the
         // window state has to reach the VM.
         self.push_trade(script, cats);
+        self.push_duel(script);
 
         // The client signals `PLAYER_TARGET_CHANGED` from `SetSelection` (`0x4b7b02`); here the
         // server's mirrored descriptor is the only news of a selection, and this pass is where it
@@ -4124,6 +4209,54 @@ pub(crate) fn intents(script: &mut UiScript) {
     }
     if script.take_trade_cancel() {
         let _ = net::send_cmd(Cmd::TradeCancel);
+    }
+
+    // Duel (`benilla-app/src/ui_duel.rs`): the server-owed accept/refusal, the popup's two verbs
+    // and the unit menu's/`/duel`'s challenge, which is a plain cast of the duel spell (7266).
+    if let Some(answer) = net::take_duel_answer() {
+        let cmd = match answer {
+            net::DuelAnswer::Accept(a) => Cmd::DuelAccept { arbiter: a },
+            net::DuelAnswer::Cancel(a) => Cmd::DuelCancel { arbiter: a },
+        };
+        let _ = net::send_cmd(cmd);
+    }
+    let own = net::ui_self_guid();
+    for request in script.take_duel_requests() {
+        match request {
+            DuelRequest::Accept => {
+                let arbiter = net::ui_duel().arbiter;
+                if arbiter != 0 {
+                    let _ = net::send_cmd(Cmd::DuelAccept { arbiter });
+                }
+            }
+            DuelRequest::Cancel => {
+                let arbiter = net::ui_duel().arbiter;
+                if arbiter != 0 {
+                    let _ = net::send_cmd(Cmd::DuelCancel { arbiter });
+                }
+            }
+            DuelRequest::StartByUnit(token) => {
+                let guid = token_guid(&token);
+                if guid != 0 && guid != own && benilla_protocol::guid::is_player(guid) {
+                    let _ = net::send_cmd(Cmd::Cast {
+                        spell: 7266,
+                        target: guid,
+                    });
+                }
+            }
+            DuelRequest::StartByName(name) => {
+                let guid = net::ui_names().into_iter().find_map(|(g, n)| {
+                    (benilla_protocol::guid::is_player(g) && n.eq_ignore_ascii_case(&name))
+                        .then_some(g)
+                });
+                if let Some(guid) = guid.filter(|g| *g != own) {
+                    let _ = net::send_cmd(Cmd::Cast {
+                        spell: 7266,
+                        target: guid,
+                    });
+                }
+            }
+        }
     }
 
     // Channel verbs, emotes and `/random`, in the stock handlers' call order.
