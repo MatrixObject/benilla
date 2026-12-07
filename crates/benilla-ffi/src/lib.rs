@@ -13694,6 +13694,22 @@ pub extern "C" fn bn_ui_char(text: *const c_char) -> u32 {
     out.unwrap_or(0)
 }
 
+/// Whether a visible EditBox holds keyboard focus. The host enables the OS IME only while this
+/// answers 1, so a Chinese IME composes into chat instead of eating WASD while walking.
+#[no_mangle]
+pub extern "C" fn bn_ui_editbox_focused() -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_UI);
+
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        BN_UI.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|script| script.has_keyboard_focus())
+        })
+    }));
+    u32::from(out.unwrap_or(false))
+}
+
 /// Paste host clipboard text into the focused EditBox, typed a character at a
 /// time as the client's paste is. Returns 1 if consumed, 0 otherwise.
 #[no_mangle]
