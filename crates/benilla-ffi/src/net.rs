@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use benilla_protocol::messages::opcode as MOVE_OP;
 use benilla_protocol::messages::{
     AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, JumpInfo, LevelUpInfo,
-    MonsterMoveFacing, Object, ObjectFields, ObjectType, ServerPacket, TradeItem, TradeStatus,
+    MirrorTimerStart, MonsterMoveFacing, Object, ObjectFields, ObjectType, ServerPacket, TradeItem, TradeStatus,
     TradeStatusExtended, WhoRequest, BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS,
     CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST, TRADE_SLOT_COUNT,
 };
@@ -2122,6 +2122,8 @@ struct Shared {
     trade: Mutex<BnNetTrade>,
     /// The duel session (`SMSG_DUEL_*`).
     duel: Mutex<BnNetDuel>,
+    /// The mirror-timer edges (`SMSG_START/PAUSE/STOP_MIRROR_TIMER`) awaiting the UI feed.
+    mirror: Mutex<VecDeque<MirrorEdge>>,
     /// The open vendor/shop window (`SMSG_LIST_INVENTORY`.. closed).
     vendor: Mutex<BnNetVendor>,
     /// `SMSG_SHOW_BANK`'s banker, cleared when the stock bank frame closes.
@@ -2430,6 +2432,7 @@ fn shared() -> &'static Shared {
         party: Mutex::new(BnNetParty::default()),
         trade: Mutex::new(BnNetTrade::default()),
         duel: Mutex::new(BnNetDuel::default()),
+        mirror: Mutex::new(VecDeque::new()),
         vendor: Mutex::new(BnNetVendor::default()),
         banker: Mutex::new(None),
         bank_errors: Mutex::new(VecDeque::new()),
@@ -3611,6 +3614,28 @@ pub(crate) fn ui_self_cast() -> Option<(u32, f32, f32)> {
 /// The live group roster, cloned.
 pub(crate) fn ui_party() -> BnNetParty {
     *shared().party.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---- the mirror timers ----
+
+/// One `SMSG_*_MIRROR_TIMER` edge, drained by the UI feed which fires the VM's three events
+/// (`benilla-app/src/ui_mirror.rs`). The server owns the countdown; the stock bar integrates
+/// `value + scale * elapsed` between packets.
+#[derive(Clone)]
+pub(crate) enum MirrorEdge {
+    Start(MirrorTimerStart),
+    Pause { kind: u32, paused: bool },
+    Stop { kind: u32 },
+}
+
+/// The mirror-timer edges since the last drain.
+pub(crate) fn take_mirror_edges() -> Vec<MirrorEdge> {
+    shared()
+        .mirror
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect()
 }
 
 // ---- the player trade ----
@@ -7522,6 +7547,29 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 });
         }
         ServerPacket::DuelCountdown { seconds } => on_duel_countdown(*seconds, sh),
+        // The breath, fatigue and feign-death bars: each edge is forwarded to the VM, which the
+        // stock `MirrorTimer.lua` integrates between packets.
+        ServerPacket::MirrorTimerStart(start) => {
+            sh.mirror
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(MirrorEdge::Start(*start));
+        }
+        ServerPacket::MirrorTimerPause { kind, paused } => {
+            sh.mirror
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(MirrorEdge::Pause {
+                    kind: *kind,
+                    paused: *paused,
+                });
+        }
+        ServerPacket::MirrorTimerStop { kind } => {
+            sh.mirror
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(MirrorEdge::Stop { kind: *kind });
+        }
         // Questgiver window. The gossip menu is the VM's own (`gossip_vm`): it latches open on this
         // packet, queries the greeting it lacks, and shows the stock `GossipFrame` once the text
         // lands — the reference's `0x4e26e0`. The `BnNetGiver` snapshot keeps feeding the host's

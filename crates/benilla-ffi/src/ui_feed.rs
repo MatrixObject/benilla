@@ -1869,6 +1869,67 @@ impl Feed {
         self.duel_held = held;
     }
 
+    /// Fire the mirror-timer edges (`benilla-app/src/ui_mirror.rs`): the stock `MirrorTimer.lua`
+    /// integrates `value + scale * elapsed`, so a START restates the bar whole. The VM's name for
+    /// type 0 is `EXHAUSTION` (the server calls it FATIGUE); an unknown type has no bar and is
+    /// dropped, as the reference drops it (its nil colour would error the stock handler).
+    fn push_mirror_timers(&mut self, script: &mut UiScript, cats: Option<&Catalogs>) {
+        for edge in net::take_mirror_edges() {
+            let raw = match edge {
+                net::MirrorEdge::Start(start) => start.kind,
+                net::MirrorEdge::Pause { kind, .. } | net::MirrorEdge::Stop { kind } => kind,
+            };
+            let (name, label) = match raw {
+                0 => ("EXHAUSTION", "EXHAUSTION_LABEL"),
+                1 => ("BREATH", "BREATH_LABEL"),
+                2 => ("FEIGNDEATH", "FEIGNDEATH_LABEL"),
+                _ => continue,
+            };
+            match edge {
+                net::MirrorEdge::Start(start) => {
+                    // `0x5e7b10`: the owning spell's name first, else the `<NAME>_LABEL` global;
+                    // feign death has none, which reads as the empty string.
+                    let spell = (start.spell_id != 0)
+                        .then(|| {
+                            cats.and_then(|c| c.spells.as_ref())
+                                .and_then(|s| s.get(start.spell_id))
+                        })
+                        .flatten()
+                        .map(|d| d.name.clone())
+                        .filter(|n| !n.is_empty());
+                    let caption = spell
+                        .or_else(|| localized_label(script, label))
+                        .unwrap_or_default();
+                    fire(
+                        script,
+                        "MIRROR_TIMER_START",
+                        vec![
+                            ScriptValue::Str(name.into()),
+                            ScriptValue::Int(i64::from(start.remaining_ms)),
+                            ScriptValue::Int(i64::from(start.duration_ms)),
+                            ScriptValue::Int(i64::from(start.scale)),
+                            ScriptValue::Int(if start.paused { 1 } else { 0 }),
+                            ScriptValue::Str(caption),
+                        ],
+                    );
+                }
+                net::MirrorEdge::Pause { paused, .. } => fire(
+                    script,
+                    "MIRROR_TIMER_PAUSE",
+                    vec![
+                        ScriptValue::Str(name.into()),
+                        ScriptValue::Int(if paused { 1 } else { 0 }),
+                    ],
+                ),
+                net::MirrorEdge::Stop { .. } => fire(
+                    script,
+                    "MIRROR_TIMER_STOP",
+                    vec![ScriptValue::Str(name.into())],
+                ),
+            }
+        }
+    }
+
     fn push_slow(
         &mut self,
         script: &mut UiScript,
@@ -2047,6 +2108,7 @@ impl Feed {
         // window state has to reach the VM.
         self.push_trade(script, cats);
         self.push_duel(script);
+        self.push_mirror_timers(script, cats);
 
         // The client signals `PLAYER_TARGET_CHANGED` from `SetSelection` (`0x4b7b02`); here the
         // server's mirrored descriptor is the only news of a selection, and this pass is where it
