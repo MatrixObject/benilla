@@ -41,7 +41,7 @@ fn is_patch_glob_match(name: &str) -> bool {
 /// [`VANILLA_BASE_ORDER`] archives, `patch.MPQ`, every `patch-?.MPQ` by case-folded name (the
 /// reference sorts descending with `strnicmp` and walks backwards), then `speech2.MPQ`. Names
 /// match case-insensitively and come back as found on disk.
-fn mount_order(dir_names: &[String]) -> Vec<String> {
+pub fn mount_order(dir_names: &[String]) -> Vec<String> {
     let find = |want: &str| {
         dir_names
             .iter()

@@ -835,18 +835,24 @@ fn cstr_to_str<'a>(s: *const c_char) -> Option<&'a str> {
 
 /// Returns a handle, or null on error.
 
-/// Every `.mpq` in `data`, in directory order. Shared by the world handle and
-/// the background model workers, which cannot borrow the handle's list.
+/// The Data dir's archives in the reference's `mount_order` (ascending priority), so a
+/// non-standard MPQ in the dir (a private server's `terrain.MPQ`, say) cannot outrank
+/// `patch-N.MPQ` and replace the shipped terrain. Shared by the world handle and the
+/// background model workers, which cannot borrow the handle's list.
 fn open_archives(data: &Path) -> Vec<Archive> {
     let mut archives: Vec<Archive> = Vec::new();
 
     if let Ok(read) = std::fs::read_dir(data) {
-        for entry in read.flatten() {
-            let p = entry.path();
-
-            if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mpq")) {
-                continue;
-            }
+        let mut names: Vec<String> = read
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mpq")))
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        // read_dir order is arbitrary; sort so case-variant ties resolve deterministically.
+        names.sort();
+        for name in benilla_formats::mount_order(&names) {
+            let p = data.join(&name);
 
             if let Ok(a) = Archive::open(&p) {
                 archives.push(a);
@@ -1022,6 +1028,10 @@ pub struct TerrainChunkRange {
     /// Kept at native resolution so `bn_terrain_chunk_alpha` can hand it to the
     /// host's per-pixel splat sampler instead of the old per-vertex average.
     shadow: Option<Vec<u8>>,
+    /// `MCNK+0x3C` low-res hole bitmap: bit `(cellY>>1)*4 + (cellX>>1)` drops
+    /// that 2x2-cell block's triangles. The flattened mesh already omits them;
+    /// a host that rebuilds the ground as its own grid needs the same bits.
+    holes: u16,
 }
 
 /// Flattened real ADT terrain, built once in `bn_load_tile` via the official
@@ -1205,6 +1215,7 @@ fn build_tile_flat_mesh(tile: &benilla_formats::TileMesh) -> Option<TileFlat> {
             layers: c.layer_textures.clone(),
             alpha: c.alpha_map.clone(),
             shadow: c.shadow.clone(),
+            holes: c.holes,
         });
     }
     // ADT liquid (MCLQ): own buffer, same tile-local + WoW->UE mirror as the
@@ -2780,6 +2791,23 @@ pub extern "C" fn bn_terrain_chunk_layer(
         *buf.add(n) = 0;
     }
     1
+}
+
+/// Chunk `i` `MCNK+0x3C` hole bitmap: bit `(cellY>>1)*4 + (cellX>>1)` set drops
+/// that 2x2-cell block's ground triangles. The flattened mesh already omits
+/// them; a host that rebuilds the ground on its own grid needs the same bits.
+/// Returns 0 for a chunk without holes and for an out-of-range `i`.
+#[no_mangle]
+pub extern "C" fn bn_terrain_chunk_holes(world: *const BnWorld, i: u32) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
+    if world.is_null() {
+        return 0;
+    }
+    let w = unsafe { &*world };
+    w.tile
+        .as_ref()
+        .and_then(|t| t.chunks.get(i as usize))
+        .map_or(0, |c| c.holes as u32)
 }
 
 /// Chunk `i` combined 64x64 RGBA alpha map (R/G/B = layers 1/2/3 blend
