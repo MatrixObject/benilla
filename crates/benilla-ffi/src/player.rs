@@ -145,11 +145,40 @@ const CAPSULE_HEIGHT: f32 = 2.027_777_7;
 
 // ---- camera ----
 const CAM_PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
-/// `crates/benilla-app/src/player/camera.rs`'s `LOOK_SENSITIVITY`: radians of
-/// camera rotation per raw mouse unit at the default move speeds and `mousespeed`
-/// 1.0. The reference's law (`0x50fee0`) is `yaw_speed × Δx / 180` and
-/// `pitch_speed × Δy / 90`, which at the default 180 and 90 both land here.
-const LOOK_SENSITIVITY: f32 = 0.003;
+/// The reference's mouse-look law (`0x50fee0`), per axis: `Δyaw° = cameraYawMoveSpeed × Δx / 800`
+/// and `Δpitch° = cameraPitchMoveSpeed × Δy / 600`, in the OS pointer pixels of `WM_MOUSEMOVE`
+/// (`0x42d31c`). `crates/benilla-app/src/player/camera.rs` keeps the same shape; this lane has the
+/// client's own unit, since the host reports `GetCursorPos` travel, which the OS already ran
+/// through `mouseSpeed` (`mousespeed`) — so that knob needs no factor here.
+const LOOK_YAW_DIVISOR: f32 = 800.0;
+const LOOK_PITCH_DIVISOR: f32 = 600.0;
+/// `cameraYawMoveSpeed` (the MOUSE_LOOK_SPEED slider) and `cameraPitchMoveSpeed`, which the stock
+/// Save writes as half of it (`UIOptionsFrame.lua:356`). Used before the CVar store exists.
+const LOOK_YAW_SPEED: f32 = 180.0;
+const LOOK_PITCH_SPEED: f32 = 90.0;
+/// The validator's own range (`0x50c000` → `0x50b330`): a row outside it is refused there, so a
+/// stored value outside it is ignored here and the shipped default stands.
+const LOOK_SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.1..=360.0;
+
+/// Radians of camera rotation per pointer pixel for one look axis, its move-speed CVar and the
+/// reference's divisor.
+fn look_rate(name: &str, default_speed: f32, divisor: f32) -> f32 {
+    let speed = crate::video_cvar(name)
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|v| LOOK_SPEED_RANGE.contains(v))
+        .unwrap_or(default_speed);
+    speed.to_radians() / divisor
+}
+
+/// The frame's two look rates, radians per pixel: the yaw axis turns 1.5× the pitch axis at the
+/// reference's own defaults, which is what makes its orbit feel like the client's.
+fn look_rates() -> (f32, f32) {
+    (
+        look_rate("cameraYawMoveSpeed", LOOK_YAW_SPEED, LOOK_YAW_DIVISOR),
+        look_rate("cameraPitchMoveSpeed", LOOK_PITCH_SPEED, LOOK_PITCH_DIVISOR),
+    )
+}
+
 const CAM_DIST_DEFAULT: f32 = 15.0; // camera_zoom's deviation, for a wider view
 /// `benilla-world`'s `CAMERA_PROBE_RADIUS` (collision.rs): the camera's sweep
 /// sphere, which keeps the near plane out of the surface it stops at.
@@ -5099,8 +5128,8 @@ impl Player {
         )
     }
 
-    /// Mouse look: `dx`/`dy` are raw pointer counts (`LOOK_SENSITIVITY` rad
-    /// each). Called every frame a button is held, so a still drag latches
+    /// Mouse look: `dx`/`dy` are the frame's OS pointer pixels, turned by the reference's
+    /// per-axis law (`0x50fee0`). Called every frame a button is held, so a still drag latches
     /// `look_active`. With `turn_body` the aim turns with the camera, as
     /// `camera` does on the turn-and-action button; the rendered body is the
     /// standing chase's to move (`player/gait.rs`), so it lags here. Without
@@ -5115,7 +5144,8 @@ impl Player {
         let turn_body =
             benilla_app::mouse_hands_off_to_body(turn_body && !self.dead, self.stand_state());
         self.look_steer = turn_body;
-        let turn = dx * LOOK_SENSITIVITY;
+        let (yaw_rate, pitch_rate) = look_rates();
+        let turn = dx * yaw_rate;
         if turn_body {
             if std::mem::take(&mut self.pose_stand_snap) {
                 // 起身后的第一个采样整条交还镜头朝向 (`0x5103e0` commits the facing, not a delta).
@@ -6056,9 +6086,11 @@ impl WorldMouse {
         0
     }
 
-    /// Charge this frame's travel to every undecided press (`0x514400`).
+    /// Charge this frame's travel to every undecided press (`0x514400`), in the same radians the
+    /// rotation law spends.
     fn note_travel(&mut self, dx: f32, dy: f32) {
-        let (yaw, pitch) = (dx.abs() * LOOK_SENSITIVITY, dy.abs() * LOOK_SENSITIVITY);
+        let (yaw_rate, pitch_rate) = look_rates();
+        let (yaw, pitch) = (dx.abs() * yaw_rate, dy.abs() * pitch_rate);
         for gesture in self.clicks.iter_mut().flatten() {
             gesture.yaw_travel += yaw;
             gesture.pitch_travel += pitch;
@@ -6172,8 +6204,10 @@ pub extern "C" fn bn_player_fly(world: *mut BnWorld, on: u32) -> u32 {
     1
 }
 
-/// Mouse look: raw pointer delta in pixels. The client's law is 0.003 rad
-/// per unit on both axes (`LOOK_SENSITIVITY`), pitch clamped to ±89°.
+/// Mouse look: the frame's OS pointer pixels, turned by the reference's per-axis law
+/// (`0x50fee0`): `cameraYawMoveSpeed × Δx / 800` degrees of yaw and
+/// `cameraPitchMoveSpeed × Δy / 600` of pitch, so yaw turns 1.5× the pitch axis at the
+/// shipped 180/90. Pitch clamped to ±89°.
 /// `turn_body` != 0 is the right button: `camera` turns the character with
 /// the camera, so the aim and the rendered body turn too. The left button
 /// only orbits, leaving the aim (and WASD's basis) where it was.
@@ -8025,7 +8059,7 @@ mod tests {
     fn right_drag_turns_the_aim_and_the_body_lags() {
         let mut p = player_on_flat();
         p.look(100.0, 0.0, true);
-        let turn = 100.0 * LOOK_SENSITIVITY;
+        let turn = 100.0 * look_rates().0;
         assert!(
             (p.cam_yaw - turn).abs() < 1.0e-5,
             "cam_yaw follows the drag"
@@ -8056,7 +8090,7 @@ mod tests {
         p.look(100.0, 0.0, false);
         assert!(p.yaw.abs() < 1.0e-6, "the aim stays put");
         assert!(p.model_yaw.abs() < 1.0e-6);
-        assert!((p.cam_yaw - 100.0 * LOOK_SENSITIVITY).abs() < 1.0e-5);
+        assert!((p.cam_yaw - 100.0 * look_rates().0).abs() < 1.0e-5);
     }
 
     #[test]
@@ -8068,7 +8102,7 @@ mod tests {
         assert!(p.yaw.abs() < 1.0e-6, "a seated body keeps its facing");
         assert!(p.model_yaw.abs() < 1.0e-6);
         assert!(
-            (p.cam_yaw - 100.0 * LOOK_SENSITIVITY).abs() < 1.0e-5,
+            (p.cam_yaw - 100.0 * look_rates().0).abs() < 1.0e-5,
             "the camera still orbits"
         );
         assert!(!p.pose_stand_snap, "an orbit does not owe a hand-back");
@@ -8081,7 +8115,8 @@ mod tests {
         let mut p = Player::new("Azeroth", -8800.0, -800.0);
         p.server_stand = 1;
         p.pose_prev = 1;
-        p.look(90.0 / LOOK_SENSITIVITY, 0.0, true);
+        // 400 px is a quarter turn at the reference's 0.225 deg/px yaw rate.
+        p.look(400.0, 0.0, true);
         let cam = p.cam_yaw;
         p.server_stand = 0;
         p.bracket_posture(0.1);
