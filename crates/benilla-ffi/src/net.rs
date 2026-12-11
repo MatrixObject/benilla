@@ -6148,8 +6148,46 @@ fn run_world(
                         ) {
                             sh.event(format!("error|battlefield|status|{error}"));
                         }
+                        // The entry map/pose is the verified world's, not the
+                        // roster row's (which is the last logout and may name
+                        // another continent, e.g. logged out inside a dungeon).
+                        let guid = sh.self_guid.load(Ordering::SeqCst);
+                        if guid != 0 {
+                            let pos = [position.x, position.y, position.z];
+                            for row in sh
+                                .chars
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter_mut()
+                                .filter(|row| row.guid == guid)
+                            {
+                                row.map = *map;
+                            }
+                            if let Some(rec) = sh
+                                .units
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_mut(&guid)
+                            {
+                                rec.pos = pos;
+                                rec.facing = *orientation;
+                                rec.spline = None;
+                                rec.disp = None;
+                            }
+                            *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((pos, *orientation));
+                            sh.event(format!(
+                                "self_login_pose|{:.2},{:.2},{:.2}|{:.2}",
+                                pos[0], pos[1], pos[2], orientation
+                            ));
+                            refresh_player(sh);
+                        }
                     }
-                    ServerPacket::NewWorld { map, .. } => {
+                    ServerPacket::NewWorld {
+                        map,
+                        position,
+                        orientation,
+                    } => {
                         sh.map_id.store(*map, Ordering::SeqCst);
                         crate::battlefield_vm::reset_world_enter();
                         if let Err(error) = session.send_body(
@@ -6162,6 +6200,45 @@ fn run_world(
                             sh.event(format!("error|worldport_ack|{e}"));
                         } else {
                             sh.event("worldport_ack");
+                        }
+                        // The transfer is also the self record's new map/pose:
+                        // the roster row still names the continent left behind,
+                        // and the host places the body from it on a map change.
+                        let guid = sh.self_guid.load(Ordering::SeqCst);
+                        if guid != 0 {
+                            let pos = [position.x, position.y, position.z];
+                            for row in sh
+                                .chars
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter_mut()
+                                .filter(|c| c.guid == guid)
+                            {
+                                row.map = *map;
+                            }
+                            if let Some(rec) = sh
+                                .units
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_mut(&guid)
+                            {
+                                rec.pos = pos;
+                                rec.facing = *orientation;
+                                rec.spline = None;
+                                rec.disp = None;
+                            }
+                            // The host's predictor takes this pose once (same
+                            // lane as a same-map Teleport), so the body moves
+                            // with the transfer.
+                            *sh.self_teleport.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((pos, *orientation));
+                            *sh.last_pose.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((pos, *orientation));
+                            sh.event(format!(
+                                "self_worldport|{map}|{:.2},{:.2},{:.2}",
+                                pos[0], pos[1], pos[2]
+                            ));
+                            refresh_player(sh);
                         }
                     }
                     ServerPacket::TransferPending { .. } => {
