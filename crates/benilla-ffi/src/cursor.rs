@@ -262,6 +262,62 @@ fn go_highlightable(
     true
 }
 
+/// The mouseover-eligibility slot (`[CGObject_C vtbl+0x54]`, asked at `0x482985`), a different
+/// question from the cursor's `+0x14`: short of it the reference publishes the NULL mouseover, so
+/// the picked body shows no name (`0x492890`), no tooltip (`0x52aa20`) and no brighten (`0x4945e0`).
+/// The two slots disagree for the marker set, which brightens with the plain pointer, and for
+/// GENERIC, whose answer is the template's highlight column; an unanswered template reads eligible,
+/// so a signpost is not blank while its query is in flight.
+pub(crate) fn mouseover(guid: u64) -> bool {
+    let Some(rec) = net::ui_unit(guid) else {
+        return false;
+    };
+    match rec.kind {
+        KIND_UNIT | KIND_PLAYER => true,
+        // A bone pile is picked (`0x480816`) but publishes no mouseover unless it has loot
+        // (`0x5d76d0`).
+        KIND_CORPSE => !rec.fields.corpse_is_bones() || rec.fields.corpse_lootable(),
+        KIND_GAMEOBJECT => go_mouseover(guid, &rec.fields),
+        _ => false,
+    }
+}
+
+/// `[+0x54]` for a GameObject (`0x5f8620`): the transport trio never joins, the marker set is
+/// constant true, GENERIC and CAPTURE_POINT read the template's column, and every other type
+/// forwards to its own `+0x14` (`0x5f9db0`).
+fn go_mouseover(guid: u64, fields: &ObjectFields) -> bool {
+    let type_id = fields.gameobject_type_id();
+    if matches!(
+        type_id,
+        GO_TYPE_TRANSPORT | GO_TYPE_MAP_OBJECT | GO_TYPE_MO_TRANSPORT
+    ) {
+        return false;
+    }
+    if matches!(
+        type_id,
+        GO_TYPE_SPELL_FOCUS | GO_TYPE_DUEL_ARBITER | GO_TYPE_FISHINGHOLE | GO_TYPE_AURA_GENERATOR
+    ) {
+        return true;
+    }
+    if matches!(type_id, GO_TYPE_GENERIC | GO_TYPE_CAPTURE_POINT) {
+        return fields
+            .object_entry()
+            .and_then(net::ui_go_template)
+            .map_or(true, |t| t.highlight);
+    }
+    // Without a resolved self there is no reaction and no channel object, so the shared gate cannot
+    // run; the app's arm needs the same pair and reads the same null.
+    let Some(own) = net::ui_self_fields() else {
+        return false;
+    };
+    go_highlightable(
+        guid,
+        fields,
+        go_reaction(fields.gameobject_faction(), &own),
+        &own,
+    )
+}
+
 /// A highlightable GameObject's cursor (`GetCursorMode 0x5f8760`): TEXT and the Mail types by type,
 /// any other its lock's data-named cursor or the gear. The lock arm needs the template, which is
 /// unanswered here, so it takes the gear.
@@ -334,7 +390,7 @@ fn loot_cursor(auto_loot: bool, shift_held: bool) -> CursorKind {
 /// `CanInteract 0x6067f0` from the local player: bit 25 clear, some `UNIT_NPC_FLAGS`, and both
 /// reactions at least neutral. A row that does not resolve reads Neutral, as the app's
 /// `ring_reaction` does.
-fn can_interact(target: &ObjectFields, own: &ObjectFields) -> bool {
+pub(crate) fn can_interact(target: &ObjectFields, own: &ObjectFields) -> bool {
     if target.unit_flags() & UNIT_FLAG_NOT_SELECTABLE != 0 || target.unit_npc_flags() == 0 {
         return false;
     }
@@ -351,7 +407,7 @@ fn can_interact(target: &ObjectFields, own: &ObjectFields) -> bool {
 /// The player's legs of the attack leg (`0x482648`-`0x4826a2`): not dead or a ghost, not mounted,
 /// not pacified. The reference's fourth term, control lost (`[0xb4b3e4]`), has no state in the
 /// middle layer's mover, so it reads kept.
-fn player_attack_legs(own: &ObjectFields) -> bool {
+pub(crate) fn player_attack_legs(own: &ObjectFields) -> bool {
     !own.unit_is_dead()
         && !own.player_is_ghost()
         && own.unit_mount_display_id() == 0

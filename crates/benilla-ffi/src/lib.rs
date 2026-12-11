@@ -12297,6 +12297,20 @@ pub extern "C" fn bn_cursor_set_pick(guid: u64, shift_held: u32) {
     let _ = out;
 }
 
+/// Whether this pick becomes the reference's mouseover at all: the eligibility slot
+/// `[CGObject_C vtbl+0x54]`, asked at `0x482985`, which gates the name (`0x492890`), the tooltip
+/// (`0x52aa20`) and the brighten (`0x4945e0`). 1 = eligible; 0 publishes the null mouseover, so the
+/// host lights nothing. The cursor's own gate is [`bn_cursor_stem`], which reads a different slot
+/// (`+0x14`) and disagrees for anvil-class objects: they brighten with the plain pointer.
+#[no_mangle]
+pub extern "C" fn bn_cursor_mouseover(guid: u64) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cursor::mouseover(guid) as u32
+    }))
+    .unwrap_or(1)
+}
+
 /// This frame's world cursor: the `Interface\Cursor\` stem the reference would park in its mode
 /// cell, e.g. `Attack`, `UnableSpeak`, `Point`. A FrameXML `SetCursor` write wins over the world
 /// classifier; over the UI with no write, the base mode is restored. Returns the bytes written,

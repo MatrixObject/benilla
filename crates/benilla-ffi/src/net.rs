@@ -431,6 +431,10 @@ pub(crate) struct GoTemplate {
     pub lock_id: u32,
     pub type_id: u32,
     pub page_id: u32,
+    /// The template's highlight column, which `0x621b00(type, semantic 0x12)` resolves: `data[1]`
+    /// for GENERIC(5) and `data[19]` for CAPTURE_POINT(29). It is that type's mouseover-eligibility
+    /// answer (`0x5f4830`, `0x5f6d80`), so a signpost with it clear is never hovered at all.
+    pub highlight: bool,
     pub name: String,
 }
 

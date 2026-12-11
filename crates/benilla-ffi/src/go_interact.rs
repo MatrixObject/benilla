@@ -49,6 +49,14 @@ pub(super) fn insert_template(
     } else {
         0
     };
+    // The mouseover-eligibility column (`0x621b00(type, semantic 0x12)`), the same law
+    // `benilla-app/src/go_templates.rs` derives: GENERIC reads `data[1]`, CAPTURE_POINT `data[19]`,
+    // every other type's slot answers from its own predicate instead of the template.
+    let highlight = match type_id {
+        5 => data.get(1).is_some_and(|&v| v != 0),
+        29 => data.get(19).is_some_and(|&v| v != 0),
+        _ => false,
+    };
     sh.go_templates
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -58,6 +66,7 @@ pub(super) fn insert_template(
                 lock_id,
                 type_id,
                 page_id,
+                highlight,
                 name,
             },
         );
