@@ -5319,7 +5319,12 @@ impl Player {
             // Touchdown from a bracketed arc takes `jump_land_pick`'s one-shot
             // (`0x602c60`): JumpEnd 39 stopped, JumpLandRun 187 running forward,
             // nothing backpedaling or walking; an arc that kept its gait lands in it.
-            self.land_id = if jumped || arc_s < LAND_MIN_AIR_S {
+            // A chair or posture touchdown is not a fall the body took: the server's
+            // seat teleport snaps the body off the ground for a frame, and the landing
+            // one-shot (JumpEnd 39) then played over the chair loop - the stray
+            // "stand up" seen right after sitting down.
+            let seated = matches!(self.stand_state(), 1 | 3 | 4 | 5 | 6 | 8);
+            self.land_id = if jumped || seated || arc_s < LAND_MIN_AIR_S {
                 0
             } else {
                 let hs = (self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1]).sqrt();
@@ -5588,8 +5593,20 @@ impl Player {
         // clips' lengths come from this body's own model (`bracket_posture`); a keyboard turn keeps
         // the sit loop rather than answering with the shuffle below.
         let posture = self.stand_state();
-        let in_pose = matches!(posture, 1 | 3 | 8);
         let still = self.posture_move_flags() & benilla_app::move_flags::ANY_MOVE == 0;
+        // A chair is a standing override in the reference, not a `Special::Pose`: the low,
+        // medium and high chair loops (102/103/104) play in place, with no get-down/get-up
+        // bracket. Mapping 4..6 onto the SIT pose played SitGround at the character origin,
+        // which read as squatting on the floor under the chair.
+        if still {
+            match posture {
+                4 => return 102,
+                5 => return 103,
+                6 => return 104,
+                _ => {}
+            }
+        }
+        let in_pose = matches!(posture, 1 | 3 | 8);
         if in_pose && still {
             if self.pose_anim != 0 {
                 return self.pose_anim;
