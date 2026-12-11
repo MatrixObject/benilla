@@ -507,7 +507,15 @@ pub extern "C" fn bn_doodad_placement(world: *const BnWorld, i: u32, out: *mut f
     let Some(tile) = w.tile.as_ref() else {
         return 0;
     };
-    let Some(d) = tile.doodads.get(i as usize) else {
+    // The merged index space: MDDF props first, then the tile's WMO-internal
+    // (MODD) props. Answering only the MDDF range left every interior prop's
+    // placement at 0, so the rig/emitter paths dropped the furniture, the
+    // torches and the chandeliers while their textures and models were fine.
+    let (position, quat, scale) = if let Some(d) = tile.doodads.get(i as usize) {
+        (d.position, crate::placement_quat(d.rotation), d.scale)
+    } else if let Some(d) = crate::wmo_doodad_at(w, i) {
+        (d.position, d.quat, d.scale)
+    } else {
         return 0;
     };
 
@@ -515,7 +523,7 @@ pub extern "C" fn bn_doodad_placement(world: *const BnWorld, i: u32, out: *mut f
     // WoW->UE mirror F = diag(1, -1, 1) conjugates a rotation into
     // q' = (-x, y, -z, w), which is what `build_wmo_flat` ends up applying
     // once the mirror is folded in.
-    let q = crate::placement_quat(d.rotation);
+    let q = quat;
     let qp = [-q[0], q[1], -q[2], q[3]];
 
     // The rotation's columns, so the matrix multiplies a point the same way
@@ -531,9 +539,9 @@ pub extern "C" fn bn_doodad_placement(world: *const BnWorld, i: u32, out: *mut f
         )
     };
 
-    let s = d.scale;
+    let s = scale;
     let (cx, cy) = tile.center;
-    let t = [d.position[0] - cx, cy - d.position[1], d.position[2]];
+    let t = [position[0] - cx, cy - position[1], position[2]];
 
     let mut m = [0.0f32; 16];
     for j in 0..3 {
