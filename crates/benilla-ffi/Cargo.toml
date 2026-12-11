@@ -15,6 +15,8 @@ benilla-mpq = { path = "../benilla-mpq" }
 benilla-adt = { path = "../benilla-adt" }
 benilla-m2 = { path = "../benilla-m2" }
 benilla-wmo = { path = "../benilla-wmo" }
+# WDT reader for WMO-only maps (`bn_load_wmo_map`: the map's single building).
+benilla-wdt = { path = "../benilla-wdt" }
 benilla-blp = { path = "../benilla-blp" }
 # Read-only use of the official adapters (adt_to_tile_mesh, load_wmo, Chain).
 # default-features off: skip the `dev` feature (bakes source-tree paths).

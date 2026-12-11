@@ -76,6 +76,15 @@ impl MapCatalog {
         self.dirs.get(&map_id).map(String::as_str)
     }
 
+    /// The `map_id` whose `Directory` is `dir` (case-insensitive), for a host that
+    /// resolves a map name to its id.
+    pub fn id_for_directory(&self, dir: &str) -> Option<u32> {
+        self.dirs
+            .iter()
+            .find(|(_, d)| d.eq_ignore_ascii_case(dir))
+            .map(|(&id, _)| id)
+    }
+
     /// The display name (`MapName_Lang`) for `map_id`, "Eastern Kingdoms".
     pub fn name(&self, map_id: u32) -> Option<&str> {
         self.names.get(&map_id).map(String::as_str)

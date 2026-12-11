@@ -694,6 +694,18 @@ pub struct BnWorld {
     /// camera probe use), shared by every placement of the model.
     wmo_collision: HashMap<String, benilla_formats::CollisionMesh>,
 
+    /// True while `tile` is a WMO-only map's single building (`bn_load_wmo_map`)
+    /// instead of parsed ADT terrain; cleared by the next real `bn_load_tile`.
+    wmo_only: bool,
+
+    /// The WMO-only map's one placement (the WDT's `MWMO`/`MODF`), kept so a
+    /// player created after the load (teleport/reset) can adopt it.
+    wmo_map: Option<benilla_formats::WmoInstance>,
+
+    /// Lowercase `Map.dbc` directory the `wmo_map` belongs to (e.g.
+    /// "deadminesinstance"), so a player for another map never adopts it.
+    wmo_map_dir: String,
+
     /// `md5translate.trs`: ADT tile -> minimap BLP hash, loaded on the first
     /// `bn_minimap_tile_path`. The minimap tiles are authored art, not a 3D pass.
     minimap: Option<benilla_formats::MinimapTranslate>,
@@ -818,6 +830,20 @@ pub(crate) fn wow_vec_to_ue(vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
 /// A CStr->&str helper that is safe to call from FFI (the caller guarantees a
 
 /// valid NUL-terminated C string).
+
+/// Copy `text` into a caller buffer (NUL-terminated). Returns the bytes written.
+fn copy_out(out: *mut c_char, cap: u32, text: &str) -> u32 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(cap as usize - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out, n);
+        *out.add(n) = 0;
+    }
+    n as u32
+}
 
 fn cstr_to_str<'a>(s: *const c_char) -> Option<&'a str> {
     if s.is_null() {
@@ -961,6 +987,10 @@ pub extern "C" fn bn_init(data_dir: *const c_char) -> *mut BnWorld {
         player: None,
 
         wmo_collision: HashMap::new(),
+
+        wmo_only: false,
+        wmo_map: None,
+        wmo_map_dir: String::new(),
 
         minimap: None,
 
@@ -2034,6 +2064,11 @@ pub extern "C" fn bn_load_tile(
 
         w.tile_path = path_lower;
 
+        // A real ADT replaces whatever WMO-only map was active.
+        w.wmo_only = false;
+        w.wmo_map = None;
+        w.wmo_map_dir.clear();
+
         w.wmo_doodads = Arc::try_unwrap(prep.wmo_doodads).unwrap_or_else(|a| (*a).clone());
 
         // Instance indices address the new tile's MODF/MDDF lists; drop stale
@@ -2062,6 +2097,10 @@ pub extern "C" fn bn_load_tile(
                     w.mcnk = root.mcnk_chunks;
                     w.tile = build_tile_flat(&bytes);
                     w.tile_path = path_lower;
+                    // A real ADT replaces whatever WMO-only map was active.
+                    w.wmo_only = false;
+                    w.wmo_map = None;
+                    w.wmo_map_dir.clear();
                     // No worker ran for this tile: resolve the buildings'
                     // props here. The root cache keeps every repeat free;
                     // the first city tile pays one root read + parse.
@@ -2168,6 +2207,165 @@ pub extern "C" fn bn_tile_center(world: *const BnWorld, out: *mut f32) -> u32 {
         *out.add(1) = t.center.1;
     }
     2
+}
+
+/// `Map.dbc` `Directory` (the MPQ map folder) for `map_id`, e.g. 36 ->
+/// "DeadminesInstance". Writes the name (NUL-terminated) and returns its
+/// length; 0 = unknown map.
+#[no_mangle]
+pub extern "C" fn bn_map_directory(
+    world: *mut BnWorld,
+    map_id: u32,
+    out: *mut c_char,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
+    if world.is_null() {
+        return 0;
+    }
+    let w = unsafe { &mut *world };
+    if !w.ensure_maps() {
+        return 0;
+    }
+    let Some(dir) = w.maps.as_ref().and_then(|m| m.directory(map_id)) else {
+        return 0;
+    };
+    let dir = dir.to_string();
+    copy_out(out, cap, &dir)
+}
+
+/// The `Map.dbc` id whose `Directory` is `dir` (case-insensitive), for the
+/// host's name -> id path. -1 = unknown.
+#[no_mangle]
+pub extern "C" fn bn_map_id_for_directory(world: *mut BnWorld, dir: *const c_char) -> i32 {
+    let _src = mem_count::in_tag(mem_count::T_CALL);
+    if world.is_null() {
+        return -1;
+    }
+    let Some(dir) = cstr_to_str(dir) else {
+        return -1;
+    };
+    let w = unsafe { &mut *world };
+    if !w.ensure_maps() {
+        return -1;
+    }
+    w.maps
+        .as_ref()
+        .and_then(|m| m.id_for_directory(dir))
+        .map_or(-1, |id| id as i32)
+}
+
+/// 1 while the loaded tile is a WMO-only map (`bn_load_wmo_map`) rather than
+/// parsed ADT terrain.
+#[no_mangle]
+pub extern "C" fn bn_tile_wmo_only(world: *const BnWorld) -> u32 {
+    if world.is_null() {
+        return 0;
+    }
+    // SAFETY: valid const handle.
+    let w = unsafe { &*world };
+    u32::from(w.wmo_only && w.tile.is_some())
+}
+
+/// Load a WMO-only map (a dungeon whose whole world is one building the WDT
+/// names): read `World\Maps\<dir>\<dir>.wdt`, take its `MWMO`/`MODF`, and make
+/// that placement the active "tile" — no terrain, `wmos = [global]`, centre at
+/// the placement so the host draws the building around it. Returns 1 when the
+/// map is WMO-only and loaded, 0 otherwise (an ADT map or a read failure).
+#[no_mangle]
+pub extern "C" fn bn_load_wmo_map(world: *mut BnWorld, map: *const c_char) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_INST);
+    if world.is_null() {
+        return 0;
+    }
+    let Some(dir) = cstr_to_str(map) else {
+        return 0;
+    };
+    // SAFETY: caller guarantees a valid, exclusive handle.
+    let w = unsafe { &mut *world };
+
+    let path = format!("World\\Maps\\{dir}\\{dir}.wdt");
+    let path_lower = path.to_ascii_lowercase();
+    if w.wmo_only && w.tile.is_some() && w.tile_path == path_lower {
+        return 1;
+    }
+
+    let bytes = w.archives.iter().rev().find_map(|a| {
+        if a.contains(&path) {
+            a.read_file(&path).ok()
+        } else {
+            None
+        }
+    });
+    let Some(bytes) = bytes else {
+        return 0;
+    };
+    let Ok(wdt) = benilla_wdt::WdtReader::new(
+        std::io::Cursor::new(bytes.as_slice()),
+        benilla_wdt::WowVersion::Classic,
+    )
+    .read() else {
+        return 0;
+    };
+    let Some(gw) = wdt.global_wmo() else {
+        return 0; // an ADT map: the streamer loads tiles instead
+    };
+    let inst = benilla_formats::WmoInstance {
+        model: gw.model.clone(),
+        position: gw.position,
+        rotation: gw.rotation,
+        // The WDT's MODF unique id is not part of `GlobalWmo`; one placement
+        // per map, so any nonzero id serves the host's straddle dedup.
+        unique_id: 1,
+        doodad_set: gw.doodad_set,
+        name_set: gw.name_set,
+    };
+    let center = (inst.position[0], inst.position[1]);
+    w.mcnk.clear();
+    w.tile = Some(TileFlat {
+        verts: Vec::new(),
+        tcolors: Vec::new(),
+        idx: Vec::new(),
+        chunks: Vec::new(),
+        wmos: vec![inst.clone()],
+        doodads: Vec::new(),
+        center,
+        lverts: Vec::new(),
+        ldepth: Vec::new(),
+        lidx: Vec::new(),
+        liquids: Vec::new(),
+    });
+    w.tile_path = path_lower;
+    w.tile_seq += 1;
+    w.wmo_flats.clear();
+    w.doodad_flats.clear();
+    w.wmo_doodads = resolve_wmo_doodads(w.chain.as_mut(), std::slice::from_ref(&inst));
+    w.wmo_only = true;
+    w.wmo_map = Some(inst.clone());
+    w.wmo_map_dir = dir.to_ascii_lowercase();
+
+    // Park the building's collision and camera meshes: the player's fold takes
+    // them instead of re-parsing the WMO (a dungeon interior is one big model).
+    if let Some(chain) = w.chain.as_mut() {
+        if !player::wmo_collision_parked(&inst.model) {
+            if let Ok(mesh) = benilla_formats::load_wmo_collision_tris(chain, &inst.model) {
+                player::wmo_collision_park(&inst.model, mesh);
+            }
+        }
+        if !player::wmo_camera_parked(&inst.model) {
+            if let Ok(mesh) = benilla_formats::load_wmo_camera_tris(chain, &inst.model) {
+                player::wmo_camera_park(&inst.model, mesh);
+            }
+        }
+    }
+    // A body that already exists (the transfer beat the streaming pass) adopts
+    // the building now so its next tick folds the floor set.
+    if let Some(p) = w.player.as_mut() {
+        if p.map_of().eq_ignore_ascii_case(dir) {
+            p.attach_wmo_map(inst);
+        }
+    }
+    1
 }
 
 /// Terrain vertex count the UE side should pre-allocate.

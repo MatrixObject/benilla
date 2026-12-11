@@ -607,6 +607,7 @@ dependencies = [
  "benilla-mpq",
  "benilla-protocol",
  "benilla-ui",
+ "benilla-wdt",
  "benilla-wmo",
  "benilla-world",
  "cpal 0.17.1",

@@ -1875,6 +1875,10 @@ pub(crate) struct CastKit {
 
 pub struct Player {
     map: String,
+    /// The WMO-only map's one placement (`bn_load_wmo_map`): the map has no
+    /// ADT, so the body's tile is the building itself and its floor set folds
+    /// from this placement like a city WMO's.
+    wmo_map: Option<benilla_formats::WmoInstance>,
     /// Feet, WoW world yards.
     pos: [f32; 3],
     /// Body facing (the aim): 0 looks along +X, π/2 along +Y. Only the right
@@ -2094,6 +2098,7 @@ impl Player {
     pub fn new(map: &str, x: f32, y: f32) -> Self {
         let mut p = Self {
             map: map.to_string(),
+            wmo_map: None,
             pos: [x, y, 0.0],
             yaw: 0.0,
             model_yaw: 0.0,
@@ -2193,8 +2198,29 @@ impl Player {
     }
 
     /// The continent this body's tiles were resolved against.
-    fn map_of(&self) -> &str {
+    pub(crate) fn map_of(&self) -> &str {
         &self.map
+    }
+
+    /// Adopt a WMO-only map's single placement: the body's own tile becomes a
+    /// collision tile whose `wmos` list is that building, so `ensure_wmo` folds
+    /// its floors and camera set exactly like a city placement's. The map has
+    /// no ADT, so without this every wanted tile stays in `missing` and the
+    /// body falls through the world.
+    pub(crate) fn attach_wmo_map(&mut self, inst: benilla_formats::WmoInstance) {
+        self.wmo_map = Some(inst.clone());
+        let k = Self::tile_of(self.pos[0], self.pos[1]);
+        self.missing.retain(|m| *m != k);
+        match self.tiles.get_mut(&k) {
+            Some(t) if t.wmos.is_empty() => t.wmos = vec![inst],
+            Some(_) => {}
+            None => {
+                let mut col = TileCol::new();
+                col.wmos = vec![inst];
+                self.tiles.insert(k, col);
+            }
+        }
+        self.reconcile_wmo_blocks();
     }
 
     /// Adopt a server-authoritative pose: feet, heading, and a clean predictor
@@ -2596,6 +2622,19 @@ impl Player {
                     }
                     None => self.missing.push(k),
                 },
+            }
+        }
+        // A WMO-only map has no ADT to parse: the one building the WDT places
+        // is the whole world, so the body's own tile is that placement and its
+        // floor set folds from `col.wmos`.
+        let own = (tx, ty);
+        if !self.tiles.contains_key(&own) {
+            if let Some(inst) = self.wmo_map.clone() {
+                self.missing.retain(|m| *m != own);
+                let mut col = TileCol::new();
+                col.wmos = vec![inst];
+                self.tiles.insert(own, col);
+                adopted = true;
             }
         }
         let evicted: Vec<(i32, i32)> = self
@@ -5821,6 +5860,11 @@ pub extern "C" fn bn_player_reset(
     };
     let w = unsafe { &mut *world };
     let mut p = Player::new(map, x, y);
+    if w.wmo_map_dir.eq_ignore_ascii_case(map) {
+        if let Some(inst) = w.wmo_map.clone() {
+            p.attach_wmo_map(inst);
+        }
+    }
     p.ensure_tiles(&w.archives);
     // A city's floors enter the set with its WMO fold, which runs in 2 ms slices
     // after this call. The drop below is a one-shot, so taken early it seats the
@@ -5911,6 +5955,11 @@ pub extern "C" fn bn_player_teleport(
     };
     if p.map_of() != map {
         p = Player::new(map, x, y);
+        if w.wmo_map_dir.eq_ignore_ascii_case(map) {
+            if let Some(inst) = w.wmo_map.clone() {
+                p.attach_wmo_map(inst);
+            }
+        }
     }
     p.set_server_pose([x, y, z], yaw);
     p.ensure_tiles(&w.archives);

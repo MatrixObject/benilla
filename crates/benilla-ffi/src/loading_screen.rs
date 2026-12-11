@@ -319,7 +319,7 @@ impl BnWorld {
         true
     }
 
-    fn ensure_maps(&mut self) -> bool {
+    pub(crate) fn ensure_maps(&mut self) -> bool {
         if self.maps.is_none() {
             let Some(chain) = self.chain.as_mut() else {
                 return false;
