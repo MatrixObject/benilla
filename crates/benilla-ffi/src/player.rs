@@ -5160,7 +5160,7 @@ impl Player {
         // pitch and the view drops: `let d_pitch = -dy * pitch_rate`
         // (`player/camera.rs`'s look rotation).
         self.cam_pitch =
-            (self.cam_pitch - dy * LOOK_SENSITIVITY).clamp(-CAM_PITCH_LIMIT, CAM_PITCH_LIMIT);
+            (self.cam_pitch - dy * pitch_rate).clamp(-CAM_PITCH_LIMIT, CAM_PITCH_LIMIT);
     }
 
     /// Whether the lower body is committed to locomotion, the vanilla
