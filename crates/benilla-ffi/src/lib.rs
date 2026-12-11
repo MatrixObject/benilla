@@ -475,8 +475,8 @@ mod social;
 
 // ---- The gossip menu: the text latch, the stock `GossipFrame`'s show, its selects ----
 
-mod gossip_vm;
 mod battlefield_vm;
+mod gossip_vm;
 mod quest_log_vm;
 
 // ---- The ground ring under the selected unit: footprint, fade and selector colour ----
@@ -3363,7 +3363,11 @@ fn build_wmo_flat_q(
                     benilla_formats::BillboardKind::LockY => 3,
                     benilla_formats::BillboardKind::LockZ => 4,
                 };
-                let pivot = [bb.pivot[0] * scale, bb.pivot[1] * scale, bb.pivot[2] * scale];
+                let pivot = [
+                    bb.pivot[0] * scale,
+                    bb.pivot[1] * scale,
+                    bb.pivot[2] * scale,
+                ];
                 let r = q_rot(q, pivot);
                 let (px, py, pz) = wow_vec_to_ue(
                     r[0] + position[0] - center.0,
@@ -3407,8 +3411,7 @@ fn build_wmo_flat_q(
             // Vanilla cut-outs (sign chains, tree foliage cards) are thin single planes whose
             // material does not always set the 0x04 two-sided bit; the 335 client draws them
             // from behind, so an alpha-tested batch is emitted two-sided as well.
-            emit_two_sided: sm.two_sided
-                || sm.blend == benilla_formats::ModelBlend::AlphaTest,
+            emit_two_sided: sm.two_sided || sm.blend == benilla_formats::ModelBlend::AlphaTest,
             blend: match sm.blend {
                 benilla_formats::ModelBlend::Opaque => 0,
                 benilla_formats::ModelBlend::AlphaTest => 1,
@@ -5744,12 +5747,7 @@ pub extern "C" fn bn_doodad_wrap(world: *const BnWorld, i: u32, j: u32, out: *mu
 /// card about the pivot on every camera change, the way the client's
 /// billboard bones rebuild their palette.
 #[no_mangle]
-pub extern "C" fn bn_doodad_billboard(
-    world: *const BnWorld,
-    i: u32,
-    j: u32,
-    out: *mut f32,
-) -> u32 {
+pub extern "C" fn bn_doodad_billboard(world: *const BnWorld, i: u32, j: u32, out: *mut f32) -> u32 {
     let _src = mem_count::in_tag(mem_count::T_CALL);
     if world.is_null() || out.is_null() {
         return 0;
@@ -9822,12 +9820,9 @@ pub extern "C" fn bn_model_has_billboards(world: *const BnWorld, model_path: *co
     };
     let w = unsafe { &*world };
     m2_rig_cached(&w.archives, p).is_some_and(|rig| {
-        rig.cached
-            .format
-            .model()
-            .bones
-            .iter()
-            .any(|bone| benilla_formats::BillboardKind::from_bone_flags(bone.flags.bits()).is_some())
+        rig.cached.format.model().bones.iter().any(|bone| {
+            benilla_formats::BillboardKind::from_bone_flags(bone.flags.bits()).is_some()
+        })
     }) as u32
 }
 
@@ -12295,7 +12290,9 @@ pub extern "C" fn bn_ui_dump_finish(buf: *mut c_char, cap: u32) -> u32 {
     } else {
         UI_DUMP_FORCE_FULL.with(|f| f.set(true));
         UI_DUMP_SETTLE_UNTIL.with(|c| {
-            c.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(600)))
+            c.set(Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(600),
+            ))
         });
         ui_dump_merge(String::new(), false)
     };
@@ -15909,7 +15906,11 @@ mod dump_patch_tests {
 
         // Nothing written since: the patch serialises nothing and the merged tree stands whole.
         let idle = dump();
-        assert_eq!(bn_ui_dump_was_patch(), 1, "an untouched tree dumps as a patch");
+        assert_eq!(
+            bn_ui_dump_was_patch(),
+            1,
+            "an untouched tree dumps as a patch"
+        );
         assert_eq!(idle, full0, "an empty patch changes no row");
 
         // Every write class a patch must carry: geometry, frame alpha, a texture's fill, text,
@@ -15926,7 +15927,11 @@ mod dump_patch_tests {
         "#,
         );
         let patched = dump();
-        assert_eq!(bn_ui_dump_was_patch(), 1, "a content write dumps as a patch");
+        assert_eq!(
+            bn_ui_dump_was_patch(),
+            1,
+            "a content write dumps as a patch"
+        );
 
         // ...and a forced full dump over the unchanged tree must agree row for row.
         bn_ui_dump_force_full();

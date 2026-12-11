@@ -7257,7 +7257,10 @@ pub extern "C" fn bn_ground_step_z(
     w.player
         .as_mut()
         .filter(|p| !p.floors_folding(to_x, to_y))
-        .and_then(|p| p.mover.ground_step_z([from_x, from_y, from_z], [to_x, to_y]))
+        .and_then(|p| {
+            p.mover
+                .ground_step_z([from_x, from_y, from_z], [to_x, to_y])
+        })
         .unwrap_or(f32::NAN)
 }
 

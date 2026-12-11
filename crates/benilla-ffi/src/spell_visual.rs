@@ -653,8 +653,7 @@ fn falloff(at: [f32; 3], listener: [f32; 3]) -> f32 {
 /// Ring a `SpellVisualKit`'s field-13 `SoundEntries` id at its unit, attenuated by distance.
 /// Kits with no sound (most state kits) stay silent.
 fn ring_kit_sound(w: &mut BnWorld, guid: u64, kit: u32) {
-    let sound = crate::fx::visual_catalog(w)
-        .and_then(|v| v.kit(kit).and_then(|k| k.sound));
+    let sound = crate::fx::visual_catalog(w).and_then(|v| v.kit(kit).and_then(|k| k.sound));
     crate::audio::probe_line(format!("spellkit {kit} on {guid} -> sound {sound:?}"));
     let Some(sound) = sound else {
         return;

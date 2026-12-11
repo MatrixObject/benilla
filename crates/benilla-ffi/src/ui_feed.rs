@@ -32,11 +32,11 @@ use benilla_ui::script::{
     ContainerSlot, ContainerState, ContainerUse, DeathAction, DeathUiState, DuelRequest,
     EnchantView, FiredInput, HeldInput, InspectView, InvSlotView, InventorySlots, LootRollEntry,
     LootRollsState, LootRow, LootState, MerchantItem, MerchantState, NearestMode, PartyMemberInfo,
-    PartyRequest, PartyState,
-    PlayerRecord, QuestAction, QuestPanel, QuestState, ScriptCall, ScriptValue, SelectionRequest,
-    SessionRequest, ShapeshiftFormView, SpellBookState, SpellSlotView, SpellTabView, TradeSideState,
-    TradeSlotItem, TradeState, UiScript, UnitBase, UnitCombatStats, UnitGuids, UnitReach,
-    UnitState, UnitTokenParse, UseArm, UseFork, VmKind, WornDisplay, EQUIPMENT_BAG,
+    PartyRequest, PartyState, PlayerRecord, QuestAction, QuestPanel, QuestState, ScriptCall,
+    ScriptValue, SelectionRequest, SessionRequest, ShapeshiftFormView, SpellBookState,
+    SpellSlotView, SpellTabView, TradeSideState, TradeSlotItem, TradeState, UiScript, UnitBase,
+    UnitCombatStats, UnitGuids, UnitReach, UnitState, UnitTokenParse, UseArm, UseFork, VmKind,
+    WornDisplay, EQUIPMENT_BAG,
 };
 
 use crate::item_vm::ItemVm;
@@ -488,11 +488,7 @@ fn roll_snapshot(active: &[ActiveRoll], cats: Option<&Catalogs>) -> LootRollsSta
 /// One queued announcement's text, or `None` while its template or a player name is in flight.
 /// The enUS shapes of `GlobalStrings.lua:2614-2633`; the vote/dice split is
 /// [`LootRoll::is_dice`], and `showLootSpam` is taken as its default 1.
-fn roll_chat_text(
-    line: &RollLine,
-    cats: Option<&Catalogs>,
-    self_guid: u64,
-) -> Option<String> {
+fn roll_chat_text(line: &RollLine, cats: Option<&Catalogs>, self_guid: u64) -> Option<String> {
     let (item_id, roll, who) = match line {
         RollLine::Announce(p) => (p.item_id, p.random_property_id, Some(p.roller)),
         RollLine::Won(p) => (p.item_id, p.random_property_id, Some(p.winner)),
@@ -1979,7 +1975,12 @@ impl Feed {
 
     /// One Lua row for a wire trade slot: name, icon, quality and link from the template cache; a
     /// template still in flight leaves them nil, exactly the reference's unresolved row.
-    fn trade_slot_row(item: &TradeItem, ours: bool, enchant: Option<String>, cats: Option<&Catalogs>) -> TradeSlotItem {
+    fn trade_slot_row(
+        item: &TradeItem,
+        ours: bool,
+        enchant: Option<String>,
+        cats: Option<&Catalogs>,
+    ) -> TradeSlotItem {
         net::ask_item_template(item.entry);
         let template = net::ui_item_template(item.entry);
         let (name, quality, inventory_type, texture) = match &template {
@@ -2033,15 +2034,15 @@ impl Feed {
             }
             TradeSideState {
                 slots,
-                gold: if ours { trade.our_gold } else { trade.their_gold },
+                gold: if ours {
+                    trade.our_gold
+                } else {
+                    trade.their_gold
+                },
             }
         };
         TradeState {
-            player: side(
-                &trade.our_slots,
-                true,
-                spell_name(trade.their_enchant),
-            ),
+            player: side(&trade.our_slots, true, spell_name(trade.their_enchant)),
             target: side(&trade.their_slots, false, spell_name(trade.our_enchant)),
         }
     }
@@ -2100,7 +2101,9 @@ impl Feed {
             let mut pushed = fresh.clone();
             // Our column as `ClickTradeButton` left it: a slot whose source has not moved keeps the
             // VM's value, so a click the session has not caught up with is not rolled back.
-            if let (Some(p), Some(held), Some(_)) = (pushed.as_mut(), held_player.as_ref(), &self.trade_last) {
+            if let (Some(p), Some(held), Some(_)) =
+                (pushed.as_mut(), held_player.as_ref(), &self.trade_last)
+            {
                 for (i, slot) in p.player.slots.iter_mut().enumerate() {
                     if !source_moved(i) {
                         *slot = held[i].clone();
@@ -2112,7 +2115,8 @@ impl Feed {
         // The per-slot repaints, arg1 the 1-based slot; an offer change signals nothing else.
         if changed && open && !opened {
             if let (Some(new), Some(old)) = (fresh.as_ref(), self.trade_last.as_ref()) {
-                let record = |s: &Option<TradeSlotItem>| s.as_ref().map(|s| (s.item_id, s.count, s.lock_id));
+                let record =
+                    |s: &Option<TradeSlotItem>| s.as_ref().map(|s| (s.item_id, s.count, s.lock_id));
                 let held = held_player.as_ref().unwrap_or(&old.player.slots);
                 let item = |s: &Option<TradeSlotItem>| s.as_ref().map(|s| (s.item_id, s.count));
                 for i in 0..7 {
@@ -2149,7 +2153,8 @@ impl Feed {
         self.trade_lines.extend(net::take_trade_lines());
         let mut waiting = Vec::new();
         for line in std::mem::take(&mut self.trade_lines) {
-            let mut text = localized_label(script, line.key).unwrap_or_else(|| line.key.to_string());
+            let mut text =
+                localized_label(script, line.key).unwrap_or_else(|| line.key.to_string());
             if line.who != 0 {
                 match net::ui_name(line.who) {
                     Some(name) => text = text.replace("%s", &name),
@@ -2229,9 +2234,7 @@ impl Feed {
                     };
                     if let Some(template) = localized_label(script, key) {
                         // The template's `%1$s`/`%2$s` picks the order; always winner then loser.
-                        let text = template
-                            .replace("%1$s", &winner)
-                            .replace("%2$s", &loser);
+                        let text = template.replace("%1$s", &winner).replace("%2$s", &loser);
                         fire(script, "CHAT_MSG_SYSTEM", vec![ScriptValue::Str(text)]);
                     }
                 }
@@ -2470,7 +2473,11 @@ impl Feed {
         // `MerchantFrame.lua:68`'s `SetPortraitTexture(..., "NPC")` still resolves.
         let trade_partner = {
             let trade = net::ui_trade();
-            if trade.open { trade.partner } else { 0 }
+            if trade.open {
+                trade.partner
+            } else {
+                0
+            }
         };
         let npc_token = if trade_partner != 0 {
             trade_partner
@@ -2989,7 +2996,12 @@ impl Feed {
 
     /// The open bank's purchase row, its events, and the bank containers/items. The containers
     /// stream at login even while `BankFrame` is closed, as the reference's item feed does.
-    fn push_bank(&mut self, script: &mut UiScript, cats: Option<&Catalogs>, player: &Option<ObjectFields>) {
+    fn push_bank(
+        &mut self,
+        script: &mut UiScript,
+        cats: Option<&Catalogs>,
+        player: &Option<ObjectFields>,
+    ) {
         use benilla_protocol::messages::bank_slot_result;
         for result in net::take_bank_errors() {
             let key = match result {
@@ -3036,15 +3048,14 @@ impl Feed {
         let bags = net::ui_bank_bags();
         let bank_bag_guids: [u64; 6] = std::array::from_fn(|i| {
             inv.iter()
-                .find(|r| {
-                    r.bag == net::BAG_EQUIPPED && usize::from(r.slot) == 63 + i
-                })
+                .find(|r| r.bag == net::BAG_EQUIPPED && usize::from(r.slot) == 63 + i)
                 .map_or(0, |r| r.guid)
         });
         let vault_guids: [u64; 24] = std::array::from_fn(|i| {
             inv.iter()
                 .find(|r| {
-                    r.bag == benilla_protocol::messages::BAG_PLAYER_INVENTORY && usize::from(r.slot) == 39 + i
+                    r.bag == benilla_protocol::messages::BAG_PLAYER_INVENTORY
+                        && usize::from(r.slot) == 39 + i
                 })
                 .map_or(0, |r| r.guid)
         });
@@ -3056,9 +3067,10 @@ impl Feed {
         });
         let mut fresh_bags: BankBagSlots = Default::default();
         for (i, bag) in fresh_bags.iter_mut().enumerate() {
-            if let Some(row) = inv.iter().find(|r| {
-                r.bag == net::BAG_EQUIPPED && usize::from(r.slot) == 63 + i
-            }) {
+            if let Some(row) = inv
+                .iter()
+                .find(|r| r.bag == net::BAG_EQUIPPED && usize::from(r.slot) == 63 + i)
+            {
                 net::ask_item_template(row.entry);
                 *bag = Some(inv_slot_view(row, cats, has_relic_slot));
             }
@@ -3126,7 +3138,14 @@ impl Feed {
             } else {
                 None
             };
-            fresh.insert(id, ContainerState { name, num_slots, slots });
+            fresh.insert(
+                id,
+                ContainerState {
+                    name,
+                    num_slots,
+                    slots,
+                },
+            );
         }
         let changed: Vec<i64> = fresh
             .keys()
@@ -3410,9 +3429,18 @@ impl Feed {
             };
             let info = net::ui_item_info(item.item_id);
             let name: String = cstr(&info.name);
+            // The loot packet's display id can be 0 where the server has not
+            // resolved it yet; the template carries the same field, so fall
+            // back to it once the query lands instead of leaving the row's
+            // icon blank for the life of the window.
+            let display_id = if item.display_info_id != 0 {
+                item.display_info_id
+            } else {
+                info.display_id
+            };
             let texture = cats
                 .and_then(|c| c.items.as_ref())
-                .and_then(|t| t.get(item.display_info_id))
+                .and_then(|t| t.get(display_id))
                 .and_then(|d| norm_icon(d.icon.clone()));
             rows.push(Some(LootRow {
                 name: (!name.is_empty()).then_some(name),

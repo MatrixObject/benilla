@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 use benilla_protocol::messages::opcode as MOVE_OP;
 use benilla_protocol::messages::{
     AttackSwingError, AttackerState, CastOutcome, CharCreateReq, ItemInfo, JumpInfo, LevelUpInfo,
-    LootAllPassed, LootRoll, LootRollWon, LootStartRoll, MirrorTimerStart, MonsterMoveFacing, Object,
-    ObjectFields, ObjectType, ServerPacket, TradeItem, TradeStatus,
-    TradeStatusExtended, WhoRequest, BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS,
-    CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST, TRADE_SLOT_COUNT,
+    LootAllPassed, LootRoll, LootRollWon, LootStartRoll, MirrorTimerStart, MonsterMoveFacing,
+    Object, ObjectFields, ObjectType, ServerPacket, TradeItem, TradeStatus, TradeStatusExtended,
+    WhoRequest, BAG_PLAYER_INVENTORY, CHAR_CREATE_SUCCESS, CHAR_DELETE_SUCCESS, SLOT_PACK_FIRST,
+    TRADE_SLOT_COUNT,
 };
 // The client's own glue laws, read rather than re-typed: which dialog a realmd answer opens, which
 // address a logon dials, how long a realm-list query waits, and the status codes a failure names.
@@ -3913,10 +3913,7 @@ pub(crate) fn take_trade_request() -> Option<TradeAnswer> {
 /// Our `CMSG_INITIATE_TRADE` goes out: a fresh session with the target as partner, and the
 /// `ERR_INITIATE_TRADE_S` line the reference parks in its name cache.
 pub(crate) fn note_trade_initiate(target: u64) {
-    let mut t = shared()
-        .trade
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut t = shared().trade.lock().unwrap_or_else(|e| e.into_inner());
     let lines = std::mem::take(&mut t.lines);
     let open_seq = t.open_seq;
     *t = BnNetTrade {
@@ -3943,20 +3940,14 @@ pub(crate) fn note_trade_accept() {
 
 /// `CancelTradeAccept`'s local half.
 pub(crate) fn note_trade_unaccept() {
-    let mut t = shared()
-        .trade
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut t = shared().trade.lock().unwrap_or_else(|e| e.into_inner());
     t.our_accept = false;
     t.own_edits = t.own_edits.wrapping_add(1);
 }
 
 /// Our gold offer, set client-side: vmangos sends it to the partner only.
 pub(crate) fn note_trade_gold(copper: u32) {
-    let mut t = shared()
-        .trade
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut t = shared().trade.lock().unwrap_or_else(|e| e.into_inner());
     if !t.open {
         return;
     }
@@ -3967,10 +3958,7 @@ pub(crate) fn note_trade_gold(copper: u32) {
 
 /// Our item in trade slot `id_1based`, taken from the bag row it was placed from.
 pub(crate) fn note_trade_own_item(id: u32, row: &BnNetInvItem) {
-    let mut t = shared()
-        .trade
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut t = shared().trade.lock().unwrap_or_else(|e| e.into_inner());
     let Some(cell) = id
         .checked_sub(1)
         .map(|i| i as usize)
@@ -4002,10 +3990,7 @@ pub(crate) fn note_trade_own_item(id: u32, row: &BnNetInvItem) {
 
 /// Our trade slot `id_1based` cleared client-side.
 pub(crate) fn note_trade_own_clear(id: u32) {
-    let mut t = shared()
-        .trade
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut t = shared().trade.lock().unwrap_or_else(|e| e.into_inner());
     let Some(cell) = id
         .checked_sub(1)
         .map(|i| i as usize)
@@ -4023,10 +4008,7 @@ pub(crate) fn note_trade_own_clear(id: u32) {
 
 /// `CloseTrade`'s close core: the window shuts, and the feed fires `TRADE_CLOSED` on the edge.
 pub(crate) fn close_trade_local() {
-    let mut t = shared()
-        .trade
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut t = shared().trade.lock().unwrap_or_else(|e| e.into_inner());
     if !t.open {
         return;
     }
@@ -4197,7 +4179,6 @@ fn on_trade_extended(ext: &TradeStatusExtended, sh: &Shared) {
     }
     t.own_offer_changed();
 }
-
 
 /// Every occupied inventory slot, in client order.
 pub(crate) fn ui_inventory() -> Vec<BnNetInvItem> {
@@ -5597,10 +5578,9 @@ fn run_world(
                     }
                 }
                 Ok(Cmd::TradeBegin) => {
-                    if let Err(e) = session.send_body(
-                        benilla_protocol::messages::opcode::CMSG_BEGIN_TRADE,
-                        &[],
-                    ) {
+                    if let Err(e) =
+                        session.send_body(benilla_protocol::messages::opcode::CMSG_BEGIN_TRADE, &[])
+                    {
                         sh.event(format!("error|trade|{e}"));
                     }
                 }
@@ -5613,26 +5593,23 @@ fn run_world(
                     }
                 }
                 Ok(Cmd::TradeUnaccept) => {
-                    if let Err(e) = session.send_body(
-                        benilla_protocol::messages::opcode::CMSG_UNACCEPT_TRADE,
-                        &[],
-                    ) {
+                    if let Err(e) = session
+                        .send_body(benilla_protocol::messages::opcode::CMSG_UNACCEPT_TRADE, &[])
+                    {
                         sh.event(format!("error|trade|{e}"));
                     }
                 }
                 Ok(Cmd::TradeCancel) => {
-                    if let Err(e) = session.send_body(
-                        benilla_protocol::messages::opcode::CMSG_CANCEL_TRADE,
-                        &[],
-                    ) {
+                    if let Err(e) = session
+                        .send_body(benilla_protocol::messages::opcode::CMSG_CANCEL_TRADE, &[])
+                    {
                         sh.event(format!("error|trade|{e}"));
                     }
                 }
                 Ok(Cmd::TradeIgnore) => {
-                    if let Err(e) = session.send_body(
-                        benilla_protocol::messages::opcode::CMSG_IGNORE_TRADE,
-                        &[],
-                    ) {
+                    if let Err(e) = session
+                        .send_body(benilla_protocol::messages::opcode::CMSG_IGNORE_TRADE, &[])
+                    {
                         sh.event(format!("error|trade|{e}"));
                     }
                 }
@@ -6139,7 +6116,11 @@ fn run_world(
                 // (empty body) so mangosd advances to PLAYER_STATE_LOGGED_IN;
                 // without it the socket is dropped after the next update tick.
                 match &packet {
-                    ServerPacket::LoginVerifyWorld { map, .. } => {
+                    ServerPacket::LoginVerifyWorld {
+                        map,
+                        position,
+                        orientation,
+                    } => {
                         sh.map_id.store(*map, Ordering::SeqCst);
                         crate::battlefield_vm::reset_world_enter();
                         if let Err(error) = session.send_body(
@@ -7339,13 +7320,8 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                         } else if let Some(arc) = rec.jump_arc.as_mut() {
                             // The pose stays authoritative: if the arc has drifted from it,
                             // move the launch height (not the phase) back under the wire.
-                            let t = arc
-                                .t0
-                                .elapsed()
-                                .as_secs_f32()
-                                .min(4.0);
-                            let predicted =
-                                arc.z0 + arc.vz * t - 0.5 * GRAVITY * t * t;
+                            let t = arc.t0.elapsed().as_secs_f32().min(4.0);
+                            let predicted = arc.z0 + arc.vz * t - 0.5 * GRAVITY * t * t;
                             if (predicted - pos[2]).abs() > 1.5 {
                                 arc.z0 += pos[2] - predicted;
                             }

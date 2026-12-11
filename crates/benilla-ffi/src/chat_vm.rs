@@ -81,7 +81,10 @@ fn channel_number(name: &str) -> Option<u32> {
     let slots = channel_slots().lock().unwrap_or_else(|e| e.into_inner());
     slots
         .iter()
-        .position(|slot| slot.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .position(|slot| {
+            slot.as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
         .map(|i| i as u32 + 1)
 }
 
@@ -89,10 +92,10 @@ fn channel_number(name: &str) -> Option<u32> {
 /// `ERR_TOO_MANY_CHAT_CHANNELS` still lets the join send, and the line then prints unstamped).
 fn claim_channel(name: &str) -> u32 {
     let mut slots = channel_slots().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = slots
-        .iter()
-        .position(|slot| slot.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-    {
+    if let Some(i) = slots.iter().position(|slot| {
+        slot.as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    }) {
         return i as u32 + 1;
     }
     match slots.iter().position(Option::is_none) {
@@ -106,10 +109,10 @@ fn claim_channel(name: &str) -> u32 {
 
 fn free_channel(name: &str) {
     let mut slots = channel_slots().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = slots
-        .iter()
-        .position(|slot| slot.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-    {
+    if let Some(i) = slots.iter().position(|slot| {
+        slot.as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    }) {
         slots[i] = None;
     }
 }
@@ -144,15 +147,35 @@ fn notice_kind(byte: u8) -> Option<&'static str> {
         n::JOINED => "CHAT_MSG_CHANNEL_JOIN",
         n::LEFT => "CHAT_MSG_CHANNEL_LEAVE",
         n::MODE_CHANGE => return None,
-        n::YOU_JOINED | n::YOU_LEFT | n::WRONG_PASSWORD | n::NOT_MEMBER | n::NOT_MODERATOR
-        | n::NOT_OWNER | n::MUTED | n::BANNED | n::THROTTLED => "CHAT_MSG_CHANNEL_NOTICE",
-        n::PASSWORD_CHANGED | n::OWNER_CHANGED | n::PLAYER_NOT_FOUND | n::CHANNEL_OWNER
-        | n::ANNOUNCEMENTS_ON | n::ANNOUNCEMENTS_OFF | n::MODERATION_ON | n::MODERATION_OFF
-        | n::PLAYER_KICKED | n::PLAYER_BANNED | n::PLAYER_UNBANNED | n::PLAYER_NOT_BANNED
-        | n::PLAYER_ALREADY_MEMBER | n::INVITE | n::INVITE_WRONG_FACTION | n::WRONG_FACTION
-        | n::INVALID_NAME | n::NOT_MODERATED | n::PLAYER_INVITED | n::PLAYER_INVITE_BANNED => {
-            "CHAT_MSG_CHANNEL_NOTICE_USER"
-        }
+        n::YOU_JOINED
+        | n::YOU_LEFT
+        | n::WRONG_PASSWORD
+        | n::NOT_MEMBER
+        | n::NOT_MODERATOR
+        | n::NOT_OWNER
+        | n::MUTED
+        | n::BANNED
+        | n::THROTTLED => "CHAT_MSG_CHANNEL_NOTICE",
+        n::PASSWORD_CHANGED
+        | n::OWNER_CHANGED
+        | n::PLAYER_NOT_FOUND
+        | n::CHANNEL_OWNER
+        | n::ANNOUNCEMENTS_ON
+        | n::ANNOUNCEMENTS_OFF
+        | n::MODERATION_ON
+        | n::MODERATION_OFF
+        | n::PLAYER_KICKED
+        | n::PLAYER_BANNED
+        | n::PLAYER_UNBANNED
+        | n::PLAYER_NOT_BANNED
+        | n::PLAYER_ALREADY_MEMBER
+        | n::INVITE
+        | n::INVITE_WRONG_FACTION
+        | n::WRONG_FACTION
+        | n::INVALID_NAME
+        | n::NOT_MODERATED
+        | n::PLAYER_INVITED
+        | n::PLAYER_INVITE_BANNED => "CHAT_MSG_CHANNEL_NOTICE_USER",
         _ => "CHAT_MSG_SYSTEM",
     })
 }
