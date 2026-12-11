@@ -29,6 +29,9 @@ benilla-ui = { path = "../benilla-ui" }
 # middle layer. Protocol only: no Bevy, no app runtime.
 benilla-protocol = { path = "../benilla-protocol" }
 benilla-app = { path = "../benilla-app" }
+# The sky law (`sky::dome_segments`, the `0x6d0f50` dawn/dusk warp) and the day/night curves, read so
+# a host that bakes its own dome vertices gets the reference numbers instead of re-deriving them.
+benilla-world = { path = "../benilla-world", default-features = false }
 # The protocol layer's error type, read for the login dialog's reference law (`downcast_ref`).
 anyhow.workspace = true
 # Glyph outlines for `bn_ui_text_bitmap` (FontString -> RGBA for the UE HUD).

@@ -87,6 +87,109 @@ impl MaterialExtension for SkyExt {
 #[derive(Component)]
 struct Sky;
 
+/// The dome's azimuthal glow for a sun-relative phase (`0xce9af8`'s six-keyframe wrap table, written
+/// by `0x6ce210`): 1 at the sun's bearing, 0 a quarter turn either side, -0.7 opposite it. The CPU
+/// twin of `shaders/sky.wgsl`'s `azimuth_glow`, published for a host that bakes its own dome vertices
+/// as the reference does (`0x6d0f50`).
+pub fn azimuth_glow(phase: f32) -> f32 {
+    let p = phase - phase.floor();
+    if p < 0.125 {
+        (p + 0.125) / 0.25 // the wrap from the 0.875 keyframe toward 1.125
+    } else if p < 0.375 {
+        1.0 - (p - 0.125) / 0.25
+    } else if p < 0.5 {
+        -0.5 * (p - 0.375) / 0.125
+    } else if p < 0.625 {
+        -0.5 - 0.2 * (p - 0.5) / 0.125
+    } else if p < 0.75 {
+        -0.7 + 0.2 * (p - 0.625) / 0.125
+    } else if p < 0.875 {
+        -0.5 + 0.5 * (p - 0.75) / 0.125
+    } else {
+        (p - 0.875) / 0.25
+    }
+}
+
+/// One mid-ring's warped colour (`0x6d0f50`): toward ring 1 while the glow is positive, and past it
+/// toward the zenith at `0.7 × |g| × S²` when negative. `S²` nests the prepass strength inside the
+/// per-segment one; 0.7 is the constant at `0x7ffd7c`. The CPU twin of `warp_one` in the shader.
+fn warp_ring(base: [f32; 3], ring1: [f32; 3], zenith: [f32; 3], g: f32, s: f32) -> [f32; 3] {
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    let s2 = s * s;
+    if g >= 0.0 {
+        mix(base, ring1, (1.0 - g) * s2)
+    } else {
+        mix(mix(base, ring1, s), zenith, 0.7 * (-g) * s2)
+    }
+}
+
+/// The reference's dawn/dusk bake, evaluated at `segments` sun-relative sectors: sector 0 is the
+/// sun's own bearing, and each holds the four mid rings (band rows 3 to 6, the stops `sky1..sky4`)
+/// in that order. The apex, the fog rim and the blend between rings stay as the plain stops are,
+/// which is what the client's Gouraud dome does.
+///
+/// A direction maps to a sector with `floor(fract((atan2(z, x) - sun_az) / 2π) × segments)`, where
+/// `sun_az` is `atan2(celestial.z, celestial.x)`. Pass `stops` and `warp_s` as the shader uniform
+/// gets them (`quant255` on the colours, `quantize(_, 4096)` on the strength) so both renderers land
+/// on the same palette; `warp_s` 0 leaves every ring untouched.
+pub fn dome_segments(stops: [[f32; 3]; 5], warp_s: f32, segments: usize) -> Vec<[f32; 3]> {
+    (0..segments)
+        .flat_map(|seg| {
+            let g = azimuth_glow(seg as f32 / segments as f32 + 0.125);
+            [1usize, 2, 3, 4].map(|r| warp_ring(stops[r], stops[1], stops[0], g, warp_s))
+        })
+        .collect()
+}
+
+/// One frame's dome palette, as the shader's uniform gets it: the six flat colours zenith→horizon
+/// (stops, then fog) quantized to bytes, the warp strength `S` quantized to 1/4096, the to-sun
+/// direction in WoW space, and the warped mid rings from [`dome_segments`] (`sectors × 4`).
+pub struct DomePalette {
+    /// `sky0..sky4` then the fog colour, each quantized to bytes.
+    pub stops: [[f32; 3]; 6],
+    /// The dawn/dusk warp strength.
+    pub warp_s: f32,
+    /// The to-sun direction in WoW space (Z-up), for the sector lookup.
+    pub sun_wow: [f32; 3],
+    /// `sectors` × the four mid rings (band rows 3 to 6), sector 0 on the sun's own bearing.
+    pub rings: Vec<[f32; 3]>,
+}
+
+/// The whole dome law for one resolved atmosphere, so an FFI host bakes the reference's numbers and
+/// re-derives nothing: [`crate::lighting::sky_warp`] and
+/// [`crate::lighting::celestial_sun_wow`] feed [`dome_segments`], the same values `update_sky_colors`
+/// pushes into `sky.wgsl`. `sectors` is the dome's segment count (the client's builder uses 24).
+pub fn dome_palette(
+    atmo: &benilla_formats::Atmosphere,
+    minute: f32,
+    sectors: usize,
+) -> DomePalette {
+    let stops: [[f32; 3]; 5] = atmo.sky.map(benilla_assets::quant255);
+    let warp_s = benilla_assets::quantize(
+        crate::lighting::sky_warp(minute, atmo.highlight_sky),
+        4096.0,
+    );
+    DomePalette {
+        stops: [
+            stops[0],
+            stops[1],
+            stops[2],
+            stops[3],
+            stops[4],
+            benilla_assets::quant255(atmo.fog_color),
+        ],
+        warp_s,
+        sun_wow: crate::lighting::celestial_sun_wow(minute),
+        rings: dome_segments(stops, warp_s, sectors),
+    }
+}
+
 /// The sky dome: spawned at startup, pinned to the camera and fed the `Light.dbc` colours each
 /// frame.
 pub(crate) struct SkyPlugin;

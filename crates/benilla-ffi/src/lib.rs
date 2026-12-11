@@ -15339,6 +15339,70 @@ pub extern "C" fn bn_light_sample(
     N
 }
 
+/// The sky dome painted by the reference's own law, for a host that builds dome vertices instead of
+/// running `sky.wgsl` (the client bakes them at `0x6d0f50`). The maths lives in
+/// `benilla_world::sky::dome_palette`, so the host reads numbers and re-derives nothing.
+/// `world`/`x`/`y`/`z`/`map`/`time` are as [`bn_light_sample`]; `sectors` is the dome's segment count
+/// (the client uses 24), 0 asks for the header only.
+/// Writes `22 + sectors × 12` floats:
+/// [0] the dawn/dusk warp strength `S` (1/4096; 0 leaves the gradient flat), [1..4] the to-sun
+/// direction in WoW space, [4..22] the six flat colours zenith→horizon (`sky0..sky4`, fog) as bytes,
+/// then for each sector from the sun's own bearing the four warped mid rings `sky1..sky4`.
+/// Returns the float count written, 0 when the tables, the row or the buffer is unusable.
+#[no_mangle]
+pub extern "C" fn bn_sky_dome(
+    world: *mut BnWorld,
+    x: f32,
+    y: f32,
+    z: f32,
+    map: u32,
+    time: u32,
+    sectors: u32,
+    out: *mut f32,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_INST);
+    const HEAD: usize = 22;
+    let sectors = sectors.min(256) as usize;
+    let want = (HEAD + sectors * 12) as u32;
+    if world.is_null() || out.is_null() || cap < want {
+        return 0;
+    }
+    // SAFETY: the caller passes the handle `bn_init` returned.
+    let w = unsafe { &mut *world };
+    if w.lights.is_none() {
+        let loaded = w
+            .chain
+            .as_mut()
+            .and_then(|c| benilla_formats::LightCatalog::load(c).ok());
+        w.lights = loaded;
+    }
+    let Some(cat) = w.lights.as_ref() else {
+        return 0;
+    };
+    let a = cat.sample_blended(
+        map,
+        [x, y, z],
+        time,
+        false,
+        benilla_formats::Submersion::Dry,
+        false,
+    );
+    let p = benilla_world::sky::dome_palette(&a, time as f32 * 0.5, sectors);
+    let mut vals = vec![0.0f32; want as usize];
+    vals[0] = p.warp_s;
+    vals[1..4].copy_from_slice(&p.sun_wow);
+    for (i, c) in p.stops.iter().enumerate() {
+        vals[4 + i * 3..7 + i * 3].copy_from_slice(c);
+    }
+    for (i, c) in p.rings.iter().enumerate() {
+        vals[HEAD + i * 3..HEAD + i * 3 + 3].copy_from_slice(c);
+    }
+    // SAFETY: `out` holds at least `cap >= want` floats.
+    unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out, want as usize) };
+    want
+}
+
 /// [`bn_light_sample`] under a liquid: the same 26 floats and layout, resolved with the zone's
 /// underwater `LightParams` slot (area-blended, as `0x6d2d00` blends every slot) or, for magma
 /// and slime, the fixed global row (`0x6d2371`). Ocean additionally runs the depth ramp

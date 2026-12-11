@@ -608,6 +608,7 @@ dependencies = [
  "benilla-protocol",
  "benilla-ui",
  "benilla-wmo",
+ "benilla-world",
  "cpal 0.17.1",
  "glam 0.30.10",
  "kira",

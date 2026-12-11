@@ -28,6 +28,14 @@ pub(super) fn sun_direction(minute: f32) -> Vec3 {
 /// polar angle 5° at solar noon to 100° (10° below the horizon) at night, offset from the camera in
 /// world space with no rotation. Returns the Bevy-space to-sun direction.
 pub(super) fn celestial_sun_direction(minute: f32) -> Vec3 {
+    let wow_to_sun = celestial_sun_wow(minute);
+    wow_to_bevy(wow_to_sun).normalize()
+}
+
+/// The same to-sun vector left in WoW space (Z-up), which is what a host that builds its own dome
+/// needs: the sky's dawn/dusk warp is keyed to the sun's WoW azimuth `atan2(z, x)` (`0x6d0f50`), not
+/// to a Bevy axis. `celestial_sun_direction` wraps this through `wow_to_bevy`.
+pub fn celestial_sun_wow(minute: f32) -> [f32; 3] {
     // Elevation table `0xce8d64` (dayProgression, polar φ): 100° is 10° below the horizon, 5° near
     // the zenith, held across noon; the azimuth table `0xce8d4c` is a constant 45°.
     const ELEV_TABLE: [(f32, f32); 5] = [
@@ -38,13 +46,10 @@ pub(super) fn celestial_sun_direction(minute: f32) -> Vec3 {
         (0.8958333, 1.7453293), // 100°  (near the horizon, sunset)
     ];
     const THETA: f32 = std::f32::consts::FRAC_PI_4; // 45°, the lighting sun's bearing
-    let dp = minute / 1440.0;
-    let phi = interp_daynight(&ELEV_TABLE, dp);
+    let phi = interp_daynight(&ELEV_TABLE, minute / 1440.0);
     let (sp, cp) = (phi.sin(), phi.cos());
-    // to-sun = (cosθ·sinφ, sinθ·sinφ, cosφ) in WoW space, not negated: the builder offsets the
-    // disc toward the sun.
-    let wow_to_sun = [sp * THETA.cos(), sp * THETA.sin(), cp];
-    wow_to_bevy(wow_to_sun).normalize()
+    // to-sun = (cosθ·sinφ, sinθ·sinφ, cosφ): not negated, the builder offsets the disc toward the sun.
+    [sp * THETA.cos(), sp * THETA.sin(), cp]
 }
 
 /// The white moon (`moon.blp`), camera to moon in Bevy space (`0x6d3b80`): elevation table
@@ -112,8 +117,9 @@ const SKY_WARP_CURVE: [(f32, f32); 6] = [
     (0.9993, 0.0), // 23:59
 ];
 
-/// The sky warp strength `S = curve(dayfrac) × highlight_sky`.
-pub(super) fn sky_warp(minute: f32, highlight_sky: f32) -> f32 {
+/// The sky warp strength `S = curve(dayfrac) × highlight_sky`. Public (and re-exported from
+/// `crate::lighting`) for the FFI's `bn_sky_dome`, which hands a host the same `S` the shader uniform gets.
+pub fn sky_warp(minute: f32, highlight_sky: f32) -> f32 {
     interp_daynight(&SKY_WARP_CURVE, minute / 1440.0) * highlight_sky
 }
 
