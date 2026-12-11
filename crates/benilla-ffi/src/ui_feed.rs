@@ -3843,6 +3843,17 @@ impl Feed {
             }
         }
 
+        // The refused click: past the service range, or the spirit healer talking to
+        // a corpse. The reference walks up or hides the NPC, so it needs no line.
+        if let Some(code) = net::take_due_click_refusal() {
+            let key = if code == 1 {
+                "ERR_USE_TOO_FAR"
+            } else {
+                "ERR_PLAYER_DEAD"
+            };
+            fire_error(script, key);
+        }
+
         let _ = dt;
     }
 

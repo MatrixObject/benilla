@@ -2292,6 +2292,12 @@ struct Shared {
     /// with the time its next line is due. A landed swing clears it (`0x5ea800`);
     /// each shown line re-arms it four seconds later (`0x5ec9b6`).
     swing_refusal: Mutex<Option<(u8, std::time::Instant)>>,
+    /// The latched click refusal: code 1 past the service range, 2 the healer
+    /// refusing a corpse, with the time its next line is due and the lines left.
+    /// The reference stays silent here because it walks up first
+    /// (`CanAutoInteract 0x60f900`); this lane has no approach, so the stock line
+    /// says what the walk would have done. A click that reaches a service clears it.
+    click_refusal: Mutex<Option<(u8, std::time::Instant, u8)>>,
     /// Our body's main-hand swing clip ([`swing_anim_main`]), resolved when the
     /// server starts our attack and again on a local swing press. The reference
     /// re-reads the armed main hand at each swing; the weapon cannot change
@@ -2529,6 +2535,7 @@ fn shared() -> &'static Shared {
         attack_target: AtomicU64::new(0),
         stop_in_flight: AtomicU32::new(0),
         swing_refusal: Mutex::new(None),
+        click_refusal: Mutex::new(None),
         self_swing_anim: AtomicU32::new(16),
         stand_state_update: AtomicU32::new(0),
         level_up_gains: Mutex::new(Vec::new()),
@@ -3624,6 +3631,39 @@ pub(crate) fn take_due_swing_refusal() -> Option<u8> {
     if now < *due {
         return None;
     }
+    *due = now + std::time::Duration::from_millis(0xfa0);
+    Some(*code)
+}
+
+/// Latch a refused click (`1` past the service range, `2` the healer and a corpse),
+/// due now with two lines to spend.
+pub(crate) fn latch_click_refusal(code: u8) {
+    let sh = shared();
+    *sh.click_refusal.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((code, std::time::Instant::now(), 2));
+}
+
+/// A click that reached a service ends the refusal: the player is talking to the NPC.
+pub(crate) fn clear_click_refusal() {
+    let sh = shared();
+    *sh.click_refusal.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The refused-click line due now, re-armed four seconds later and spent after two
+/// lines, so a held button nags once rather than on every click.
+pub(crate) fn take_due_click_refusal() -> Option<u8> {
+    let sh = shared();
+    let mut latch = sh.click_refusal.lock().unwrap_or_else(|e| e.into_inner());
+    let (code, due, left) = latch.as_mut()?;
+    if *left == 0 {
+        *latch = None;
+        return None;
+    }
+    let now = std::time::Instant::now();
+    if now < *due {
+        return None;
+    }
+    *left -= 1;
     *due = now + std::time::Duration::from_millis(0xfa0);
     Some(*code)
 }
@@ -9115,7 +9155,21 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
     if dead {
         return 3;
     }
-    if crate::ui_feed::attackable(guid) {
+    // The sword comes after the service ladder, as the cursor's classifier (`0x482200` through
+    // `CanInteract 0x6067f0` into `0x60c162`) and the app's click both transcribe it: a talkable NPC
+    // is never swung at. The sword also needs the player's own legs (`0x48264a`: not dead or a
+    // ghost, not mounted, not pacified). A ghost swinging at its healer is what hid the revive
+    // dialog behind a repeated `ERR_BADATTACKFACING`. An unknown local player keeps the old
+    // behaviour: a data gap must not cost a live player their swing.
+    let own = ui_self_fields();
+    let talkable = own
+        .as_ref()
+        .is_some_and(|own| crate::cursor::can_interact(&unit.fields, own));
+    let sword = own
+        .as_ref()
+        .map_or(true, |own| crate::cursor::player_attack_legs(own))
+        && crate::ui_feed::attackable(guid);
+    if !talkable && sword {
         // `SetSelection`'s teardown stops the old attack (`0x493a08`) before the new
         // unit's swing (`0x4936a3`), which is why that start may send past a stop that
         // is still in flight; a same-unit re-click returns before either (`0x493617`).
@@ -9136,9 +9190,16 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
         let d2 = crate::cursor::dist_sq(unit.pos, own);
         d2.is_finite() && d2 > crate::cursor::SERVICE_RANGE_SQ
     }) {
+        // Deviation from the reference, which walks the player up instead of
+        // saying anything: the line is the stock too-far one the error frame owns.
+        latch_click_refusal(1);
         return 3;
     }
-    match service_send(npc_flags, ui_quest_status(guid)) {
+    let hello = service_send(npc_flags, ui_quest_status(guid));
+    if hello.is_some() {
+        clear_click_refusal();
+    }
+    match hello {
         Some(34) => queued(Cmd::GossipHello(guid), 34),
         Some(18) => queued(Cmd::GiverHello(guid), 18),
         Some(28) => queued(Cmd::VendorList(guid), 28),
@@ -9148,7 +9209,18 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
         _ if npc_flags & npc_flags::SPIRITHEALER != 0
             && ui_player().is_some_and(|p| p.ghost != 0) =>
         {
+            clear_click_refusal();
             ask_spirit_healer(guid);
+            3
+        }
+        // The same NPC answers nothing to a corpse, which is the state a player who
+        // has not released into a spirit is in. The reference has no line for it
+        // because its healer is not clickable there; ours is, so the stock
+        // `You are dead!` says why the click did nothing.
+        _ if npc_flags & npc_flags::SPIRITHEALER != 0
+            && ui_player().is_some_and(|p| p.dead != 0 && p.ghost == 0) =>
+        {
+            latch_click_refusal(2);
             3
         }
         _ => 3,
