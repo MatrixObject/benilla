@@ -484,16 +484,21 @@ impl State {
                 [u0 + CELL, v0],
                 [u0, v0],
             ];
-            for k in [0, 1, 2, 0, 2, 3] {
+            // Six vertices per quad: the host expands a lane as two triangles (0,1,2) and
+            // (3,4,5), so the perimeter is walked twice - bl,br,tr then bl,tr,tl. The write
+            // offset is the slot, not the corner: keying both on the corner list left slots 4
+            // and 5 unwritten, and the host's finite check then dropped the whole lane (the
+            // 4.2 "no bubbles" frame).
+            for (slot, &k) in [0usize, 1, 2, 0, 2, 3].iter().enumerate() {
                 if out.is_null() || cap == 0 {
                     continue;
                 }
-                if submitted * 6 + k >= cap as usize {
+                if submitted * 6 + slot >= cap as usize {
                     return (submitted * 6) as u32;
                 }
                 let p = corners[k];
                 unsafe {
-                    *out.add(submitted * 6 + k) = BnEffectVertex {
+                    *out.add(submitted * 6 + slot) = BnEffectVertex {
                         pos: [eye[0] + p[0], eye[1] + p[1], eye[2] + p[2]],
                         uv: uvs[k],
                         color: [1.0, 1.0, 1.0, 1.0],
