@@ -20,9 +20,11 @@
 //!
 //! Three gaps, all from machinery the dll does not carry, each a rung that only bites outside a
 //! first zone:
-//! - [`plate_is_friendly`] and [`plate_rank`] reduce `CanAttack` (`0x606980`) to the two
-//!   `FactionTemplate.dbc` reactions (`0x606640`), the comparator [`crate::selection_ring`] already
-//!   answers the ring colour with, because the dll holds no reputation standings and no at-war walk.
+//! - [`is_enemy`] reduces `CanAttack` (`0x606980`) to the victim's flag refusals and the
+//!   `FactionTemplate.dbc` comparator (`0x606640`) that [`crate::selection_ring`] already answers
+//!   the ring colour with, because the dll holds no reputation standings and no at-war walk. The
+//!   attacker's side of the cross-flag test (`0x606a05`-`0x606a8a`) is not run because it keys on
+//!   whether the victim has a controlling owner, which the dll does not resolve.
 //! - The anchor is the authored PlayerName attachment at the rest pose, not the posed one the
 //!   reference reads (`0x608640`): no dll export answers another model's bone pose, so a unit whose
 //!   animation lifts or drops its head hangs its plate at the bind height.
@@ -372,10 +374,31 @@ fn overhead_height(world: &mut BnWorld, display_id: u32, mounted: bool) -> f32 {
     height
 }
 
-/// `CanAttack` from the player (`0x606980`), reduced to the template comparator: the mixed
-/// player-unit arm (`0x606b7f`) refuses only at a friendly reaction, so a neutral unit is on the
-/// enemy side of the plates. See the module header for what the reduction drops.
+/// The victim's `UNIT_FIELD_FLAGS` that each refuse an attack (`0x6069b7`-`0x6069ff`): bits 1, 7,
+/// 16, 20 and 25. A server-spawned event unit carries bit 7, which is why it rides no plate.
+const CANNOT_BE_ATTACKED: u32 = 0x2 | 0x80 | 0x1_0000 | 0x10_0000 | 0x200_0000;
+/// The cross-flag immunity (`0x606a05`-`0x606a8a`): a victim's 0x100 refuses a controlled attacker,
+/// which is always the case for the local player. The mirror 0x200 keys on an uncontrolled one.
+const IMMUNE_TO_CONTROLLED: u32 = 0x100;
+
+/// `BN_PLATE_LOG=1` traces every plate candidate's flags and side to the `BENILLA_MEMLOG` sink,
+/// which is how a unit that should not carry a plate gets named. Read once, so the drive loop
+/// does not touch the environment per frame.
+fn plate_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BN_PLATE_LOG").is_ok())
+}
+
+/// `CanAttack` from the player (`0x606980`). The flag refusals run before any reaction is asked;
+/// the mixed player-unit arm (`0x606b7f`) then attacks anything not Friendly, so a neutral unit is
+/// on the enemy side of the plates. See the module header for what the reaction leg drops.
 fn is_enemy(factions: Option<&FactionCatalog>, target: &ObjectFields, own: &ObjectFields) -> bool {
+    // The victim's side of the cross test, which is the only one that can refuse here: the local
+    // player is controlled (`UNIT_FIELD_FLAGS` bit 3), so its 0x100 bites and its 0x200 does not.
+    // A's own pair is not tested — it needs B's controlling owner, which the dll does not resolve.
+    if target.unit_flags() & (CANNOT_BE_ATTACKED | IMMUNE_TO_CONTROLLED) != 0 {
+        return false;
+    }
     let (Some(t), Some(p)) = (template_of(factions, target), own_template(factions, own)) else {
         return false;
     };
@@ -420,7 +443,10 @@ pub(crate) fn name_colour(world: *mut BnWorld, guid: u64, out: *mut f32) -> u32 
         return 0;
     }
     let cats = factions(world);
-    let tint = plate_tint(plate_rank(cats.as_deref(), &unit.fields, &own), unit.kind == 4);
+    let tint = plate_tint(
+        plate_rank(cats.as_deref(), &unit.fields, &own),
+        unit.kind == 4,
+    );
     unsafe {
         *out.add(0) = tint[0];
         *out.add(1) = tint[1];
@@ -543,32 +569,37 @@ pub(crate) fn drive(world: *mut BnWorld, script: &mut UiScript) {
             continue;
         }
         // Only the hostile side carries a 2D plate: the plate is the health bar, and the friendly
-        // side reads its names through the host's 3D overhead text. "Hostile side" is the
-        // reference's CanAttack reduction - neutral is attackable, so it keeps its plate. When
-        // either FactionTemplate row is missing the side cannot be told apart; keep the plate
-        // rather than dropping every plate on a data gap.
-        let enemy = match (
-            template_of(cats.as_deref(), f),
-            crate::selection_ring::own_template(cats.as_deref(), &own),
-        ) {
-            (Some(t), Some(p)) => p.reaction_toward(&t) != Reaction::Friendly,
-            _ => false,
-        };
+        // side reads its names through the host's 3D overhead text. "Hostile side" is `is_enemy` —
+        // the reference's CanAttack, flag refusals included, so a unit the player cannot attack
+        // rides no bar. Neutral is attackable, so it keeps its plate; a missing FactionTemplate
+        // row cannot be told from a friendly one, so it drops the bar rather than hang a friendly
+        // one on an enemy.
+        let entry = f
+            .raw_fields()
+            .find(|(i, _)| *i == 3)
+            .map(|(_, v)| v)
+            .unwrap_or(0);
+        let enemy = is_enemy(cats.as_deref(), f, &own);
+        if plate_log() {
+            let tmpl = net::ui_creature(entry);
+            crate::mem_count::log(&format!(
+                "plate: guid={guid} kind={} entry={entry} ctype={} name={} flags=0x{:x} \
+                 own=0x{:x} enemy={enemy}\n",
+                unit.kind,
+                tmpl.as_ref().map(|t| t.creature_type).unwrap_or(0),
+                tmpl.map(|t| t.name).unwrap_or_default(),
+                f.unit_flags(),
+                own.unit_flags(),
+            ));
+        }
         // The category CVars are not consulted: this client registers both at "0" and has no
         // working options panel, so gating on them removed every plate.
         if !enemy {
             continue;
         }
         // A critter (`CreatureType` 8: deer, rabbits) is not attackable, so no health bar rides it.
-        if unit.kind == 3 {
-            let entry = f
-                .raw_fields()
-                .find(|(i, _)| *i == 3)
-                .map(|(_, v)| v)
-                .unwrap_or(0);
-            if net::ui_creature(entry).is_some_and(|t| t.creature_type == 8) {
-                continue;
-            }
+        if unit.kind == 3 && net::ui_creature(entry).is_some_and(|t| t.creature_type == 8) {
+            continue;
         }
         // The friendly names ride the host's 3D cards, so no name-only plate exists here.
         let name_only = false;
