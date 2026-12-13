@@ -208,6 +208,13 @@ impl UiScript {
                 let old_handle = model.mouseover.filter(|&h| model.arena.frame(h).is_some());
                 let old_id = old_handle.and_then(|h| model.frame_to_id.get(&h).copied());
                 model.mouseover = new_handle;
+                // The dump's HIGHLIGHT rows and the label's font state are read off this slot at
+                // extract time, so both frames' rows change without any write naming them: name
+                // them here, or the incremental walk keeps the left button lit and never lights
+                // the entered one.
+                for h in old_handle.into_iter().chain(new_handle) {
+                    model.mark_dump_dirty_frame(h);
+                }
                 // Crossing a button's boundary changes no button state: the enter/leave notifies
                 // (`0x779490`/`0x7794e0`) read `[+0x328]` only as a disabled guard, so a press
                 // walked off a button stays pushed until the drag start (`0x7793f0`) un-presses a

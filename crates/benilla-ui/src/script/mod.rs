@@ -622,6 +622,13 @@ fn is_dump_mutator(name: &str) -> bool {
         || name.starts_with("Clear")
         || name.starts_with("Append")
         || matches!(name, "Show" | "Hide")
+        // The four that change the emitted rows and match none of the prefixes: the locked
+        // highlight turns the HIGHLIGHT layer on with the cursor elsewhere, and the enable edge
+        // swaps the state texture and the label's font object.
+        || matches!(
+            name,
+            "LockHighlight" | "UnlockHighlight" | "Enable" | "Disable"
+        )
 }
 
 /// Wrap every mutating method in the five widget method tables so a call marks its receiver's

@@ -259,6 +259,10 @@ pub(super) fn edge(
     h: FrameHandle,
     f: impl FnOnce(&mut ButtonState) -> crate::widget::ShownWrites,
 ) {
+    // The latched state picks which of the normal/pushed/disabled textures and which label font the
+    // dump emits, and no Lua write names that transition: mark the owner or the row set goes stale
+    // on release, leaving a clicked button holding its pressed art.
+    model.mark_dump_dirty_frame(h);
     let writes = match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
         Some(KindState::Button(bs)) => f(bs),
         _ => return,
