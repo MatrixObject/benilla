@@ -659,7 +659,7 @@ fn wrap_dump_mutators(lua: &Lua) -> mlua::Result<()> {
 /// table as [`super::object::frame_meta_for`] links it into a frame's lookup (`SetValue` on a
 /// StatusBar lives there, outside the core five).
 fn wrap_dump_mutators_in(lua: &Lua, table: &mlua::Table) -> mlua::Result<()> {
-    use mlua::{Function, MultiValue, Table, Value};
+    use mlua::{Function, MultiValue, Value};
 
     let mut wrap: Vec<(String, Function)> = Vec::new();
     for pair in table.pairs::<Value, Value>() {
