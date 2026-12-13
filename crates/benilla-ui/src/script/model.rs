@@ -312,6 +312,10 @@ pub(crate) struct Model {
     /// reference's `[root+0x1100]` flag (set at `0x764cbb`/`0x764b8d`, pumped at `0x7657a1` into
     /// `0x7660d0`).
     pub(crate) hover_repick: bool,
+    /// The last mouse move the handler accepted, in VM units (`[root+0x1118]` and `[root+0x111c]`,
+    /// compared at `0x766122`/`0x766132`): a move to the same point returns 0 before any probe, so a
+    /// still cursor arms no drag and changes no hover.
+    pub(crate) last_move: Option<(f32, f32)>,
     /// The world mouseover as last published (`[0xb4e2c8]`, with the WorldFrame's own copy
     /// `[wf+0x340]`): the pick's change check and the hover leaves read and write it
     /// ([`super::mouseover`]).
@@ -1371,6 +1375,7 @@ impl Model {
             key_consumers: HashMap::new(),
             mouseover: None,
             hover_repick: false,
+            last_move: None,
             world_mouseover: None,
             minimap_blip: None,
             mouse_down_on: HashMap::new(),

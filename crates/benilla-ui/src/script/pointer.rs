@@ -157,11 +157,34 @@ impl UiScript {
         model.arena.frame(fh)?.name.clone()
     }
 
+    /// Move the cursor to `(x, y)`, as the OS mouse-move event arrives. A move to the point the
+    /// last accepted move held is dropped whole (`0x766103`–`0x766132`), which is what keeps a
+    /// still cursor from re-walking the hover and re-arming the drag between a press and its
+    /// release. The tick's stored-event re-pick goes through [`Self::mouse_move_repick`] instead.
+    pub fn mouse_move(&mut self, x: f32, y: f32) -> Option<u32> {
+        let repeated = self.model_ref().last_move == Some((x, y));
+        if repeated {
+            let model = self.model_ref();
+            return model
+                .mouseover
+                .and_then(|h| model.frame_to_id.get(&h).copied());
+        }
+        self.model_mut().last_move = Some((x, y));
+        self.mouse_move_walk(x, y)
+    }
+
+    /// The re-pick of the stored event (`[root+0x1100]`, set at `0x764b84`/`0x764b8d`, pumped at
+    /// `0x7657a1`): the position compare is the fresh event's gate, so this walks again at the
+    /// unchanged cursor and lets a frame shown or hidden under a still cursor take the hover.
+    pub(crate) fn mouse_move_repick(&mut self, x: f32, y: f32) -> Option<u32> {
+        self.mouse_move_walk(x, y)
+    }
+
     /// Move the cursor to `(x, y)`. When the hovered frame changes, fires `OnLeave` on the old one
     /// if still live and `OnEnter` on the new, both with the arg globals untouched; a disabled
     /// Button takes the hover but fires neither ([`button::hover_notify_runs`]). A frame move or
     /// size in flight takes the move instead, and nothing else runs. Returns the hovered frame id.
-    pub fn mouse_move(&mut self, x: f32, y: f32) -> Option<u32> {
+    fn mouse_move_walk(&mut self, x: f32, y: f32) -> Option<u32> {
         {
             let mut model = self.model_mut();
             // The walk saves the event before its move/size check (`0x76615f`), so the re-pick's

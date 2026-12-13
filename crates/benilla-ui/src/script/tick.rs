@@ -223,7 +223,7 @@ impl super::UiScript {
             due.then_some(model.cursor_pos)
         };
         if let Some((x, y)) = repick {
-            self.mouse_move(x, y);
+            self.mouse_move_repick(x, y);
         }
         self.paint_model_panes();
         // `WOW_UI_HANDLERS=<secs>`: last, so its report covers everything this tick fired.
