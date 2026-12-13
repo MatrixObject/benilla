@@ -1,5 +1,8 @@
 # benilla
 
+> **接手先读 `D:\bnlogs\HANDOVER.md`** — 这条 lane 与 nezha 宿主、benilla-wotlk(3.3.5) 三条树的现场：
+> 未提交的临时探针、未复测的修复、335 的性能账与已否决的方向、构建/部署/探测命令。
+
 A from-scratch World of Warcraft 1.12.1 client in Rust and Bevy. The reference client is the
 spec: benilla is a faithful, modern implementation of it, not a place to get creative.
 
