@@ -326,14 +326,16 @@ pub(crate) fn anim_window(
     // The requested id, else its `PlayableAnimationLookup` substitute. An id the model does not
     // author misses (the caller keeps its current sequence), as the client's ownership test does.
     let slot = resolve_anim_slot(cached.format.model(), anim_id)?;
-    let a = benilla_formats::parse_m2_animations(&cached.bytes)
+    // The record scalars only: the bone-key parse behind `parse_m2_animations` is
+    // thousands of allocations this call never reads.
+    let a = benilla_formats::parse_m2_anim_records(&cached.bytes)
         .into_iter()
         .find(|a| a.seq_index == slot as usize)?;
     Some((
         a.seq_index as u32,
         a.start_ms,
         a.end_ms,
-        a.end_ms.saturating_sub(a.start_ms),
+        a.duration_ms,
         a.looping,
     ))
 }
@@ -348,7 +350,7 @@ pub(crate) fn anim_move_speeds(w: &BnWorld, path: &str, anim_ids: &[u16]) -> Vec
     let Some(cached) = crate::m2_cached(&w.archives, path) else {
         return missing();
     };
-    let anims = benilla_formats::parse_m2_animations(&cached.bytes);
+    let anims = benilla_formats::parse_m2_anim_records(&cached.bytes);
     anim_ids
         .iter()
         .map(|&anim_id| {

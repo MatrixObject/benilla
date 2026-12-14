@@ -695,6 +695,51 @@ pub fn parse_m2_animations(b: &[u8]) -> Vec<ModelAnimation> {
     out
 }
 
+/// One `MD20` animation record's scalars: what a clip lookup answers with, without touching a
+/// single key track. [`parse_m2_animations`] bands every bone of every sequence, which is tens of
+/// thousands of allocations per call — the render-thread clip commits in `benilla-ffi` only read
+/// the window, the loop flag and `moveSpeed`, and were paying that parse each time.
+pub struct M2AnimRecord {
+    pub anim_id: u16,
+    pub seq_index: usize,
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub duration_ms: u32,
+    pub move_speed: f32,
+    pub looping: bool,
+}
+
+/// The sequence table, records only. Same header checks, stride and `duration <= 0` skip as
+/// [`parse_m2_animations`], so the two agree on which sequences exist and in what order.
+pub fn parse_m2_anim_records(b: &[u8]) -> Vec<M2AnimRecord> {
+    if b.len() < 0x40 || &b[0..4] != b"MD20" {
+        return Vec::new();
+    }
+    let (seq_count, seq_ofs) = (le_u32(b, 0x1c) as usize, le_u32(b, 0x20) as usize);
+    let mut out = Vec::new();
+    for s in 0..seq_count {
+        let rec = seq_ofs + s * 0x44;
+        if rec + 0x44 > b.len() {
+            break;
+        }
+        let (start, end, flags) = (le_u32(b, rec + 0x04), le_u32(b, rec + 0x08), le_u32(b, rec + 0x10));
+        let duration = end.saturating_sub(start);
+        if duration == 0 {
+            continue;
+        }
+        out.push(M2AnimRecord {
+            anim_id: le_u16(b, rec),
+            seq_index: s,
+            start_ms: start,
+            end_ms: end,
+            duration_ms: duration,
+            move_speed: le_f32(b, rec + 0x0c),
+            looping: flags & 1 == 0,
+        });
+    }
+    out
+}
+
 /// One bone track as a global-sequence channel: `None` without a global sequence, a non-zero
 /// period and two keys (a lone key is a constant [`ChannelTrack::band`] folds into every clip).
 fn read_global_channel<T>(

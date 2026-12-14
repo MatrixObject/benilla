@@ -6409,10 +6409,13 @@ fn model_workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
 
     STARTED.get_or_init(|| {
+        // Matched to the decode pool: the host holds a tile's doodad cursor
+        // while a prop model is still unparsed, so a second parser only helps
+        // if the models land inside the same wait the textures do.
         let n = std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(2)
-            .clamp(1, 2);
+            .clamp(1, 4);
 
         for i in 0..n {
             let _ = std::thread::Builder::new()
@@ -9027,6 +9030,14 @@ fn skin_vertices(model: &benilla_m2::M2Model, mats: &[BnMat4]) -> Vec<[f32; 3]> 
         let mut acc = [0.0f32; 3];
 
         for k in 0..4 {
+            // An M2 vertex carries four weight slots but usually one or two
+            // authored influences, and a zero slot adds exactly nothing to the
+            // blend. Skipping it drops the per-vertex matrix transforms from
+            // four to the influences the artist actually wrote.
+            if ws[k] == 0.0 {
+                continue;
+            }
+
             let bi = idxs[k];
 
             if bi < mats.len() {
@@ -9211,8 +9222,7 @@ fn apply_billboards(
     }
 }
 
-/// Skinned normals through the inverse-transpose of each vertex's blended
-/// frame (the client draws a billboard card lit by its turned basis).
+/// Skin normals through the blended bone frame, the way `0x71a460` does it.
 fn skin_normals(model: &benilla_m2::M2Model, mats: &[BnMat4]) -> Vec<[f32; 3]> {
     let mut out = Vec::with_capacity(model.vertices.len());
     for v in &model.vertices {
@@ -9229,13 +9239,16 @@ fn skin_normals(model: &benilla_m2::M2Model, mats: &[BnMat4]) -> Vec<[f32; 3]> {
             v.bone_weights[2] as f32 / 255.0,
             v.bone_weights[3] as f32 / 255.0,
         ];
-        let mut frame: BnMat4 = [
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ];
+        // A weighted blend starts from nothing, the same accumulation the
+        // position blend in `skin_vertices` runs, so the frame is
+        // `sum w_k * M_k`.
+        let mut frame: BnMat4 = [0.0; 16];
+        let mut blended = false;
         for k in 0..4 {
-            if idxs[k] >= mats.len() {
+            if ws[k] == 0.0 || idxs[k] >= mats.len() {
                 continue;
             }
+            blended = true;
             let m = &mats[idxs[k]];
             for row in 0..3 {
                 for col in 0..3 {
@@ -9243,12 +9256,18 @@ fn skin_normals(model: &benilla_m2::M2Model, mats: &[BnMat4]) -> Vec<[f32; 3]> {
                 }
             }
         }
-        out.push(if let Some(inv) = inverse_3x3_rows(&frame) {
+        // The frame must be the weighted sum itself: seeding the accumulation
+        // with the identity gives `I + sum w_k * M_k`, which leaves a posed
+        // normal at the half-angle between rest and pose. The normal then takes
+        // that same blended 3x3 directly, as the position does, and no inverse
+        // transpose runs per vertex (the 1.12.1 software skinning at 0x71a912 to
+        // 0x71a9a5 does exactly this).
+        out.push(if blended {
             vnorm(
                 [
-                    local[0] * inv[0][0] + local[1] * inv[1][0] + local[2] * inv[2][0],
-                    local[0] * inv[0][1] + local[1] * inv[1][1] + local[2] * inv[2][1],
-                    local[0] * inv[0][2] + local[1] * inv[1][2] + local[2] * inv[2][2],
+                    frame[0] * local[0] + frame[1] * local[1] + frame[2] * local[2],
+                    frame[4] * local[0] + frame[5] * local[1] + frame[6] * local[2],
+                    frame[8] * local[0] + frame[9] * local[1] + frame[10] * local[2],
                 ],
                 [0.0, 0.0, 1.0],
             )
@@ -9806,6 +9825,116 @@ pub extern "C" fn bn_model_skinned_positions_masked_twist(
         out,
         cap,
     )
+}
+
+/// Skinned positions and normals through the same blended bone frame without
+/// the billboard pass. A posed body whose model has no camera-facing bone
+/// still needs its normals carried through the same blend the positions take:
+/// the reference's skinning rotates the normal by the blended bone frame
+/// (`0x71a912`), so a death clip that tips the whole body onto the ground
+/// turns every rest normal with it. Leaving the rest normals in place lights
+/// the corpse as if it were still upright - the sun side goes dark and the
+/// body reads as flat grey.
+#[no_mangle]
+pub extern "C" fn bn_model_skinned_positions_twist_normals(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    anim_idx: u32,
+    time_ms: u32,
+    twist_spine: f32,
+    twist_head: f32,
+    out: *mut f32,
+    out_normals: *mut f32,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    write_skinned_vertices_with_normals(world, model_path, out, out_normals, cap, |rig| {
+        let model = rig.cached.format.model();
+        let mut mats: Vec<BnMat4> = (0..rig.bones.len())
+            .map(|i| {
+                bone_matrix_at(
+                    &rig.bones,
+                    anim_idx as usize,
+                    time_ms,
+                    time_ms,
+                    &rig.global_seqs,
+                    i,
+                )
+            })
+            .collect();
+        twist_pose(&rig.bones, &mut mats, twist_spine, twist_head);
+        (skin_vertices(model, &mats), skin_normals(model, &mats))
+    })
+}
+
+/// The masked two-clip form of [`bn_model_skinned_positions_twist_normals`]:
+/// the base anim drives the whole model, the overlay anim the upper-body subtree.
+#[no_mangle]
+pub extern "C" fn bn_model_skinned_positions_masked_twist_normals(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    base_anim: u32,
+    base_ms: u32,
+    over_anim: u32,
+    over_ms: u32,
+    weight: f32,
+    twist_spine: f32,
+    twist_head: f32,
+    out: *mut f32,
+    out_normals: *mut f32,
+    cap: u32,
+) -> u32 {
+    let _src = mem_count::in_tag(mem_count::T_CHAR);
+    write_skinned_vertices_with_normals(world, model_path, out, out_normals, cap, |rig| {
+        let model = rig.cached.format.model();
+        let upper = upper_subtree(&rig.bones, 4);
+        let mut mats = masked_bone_matrices(
+            &rig.bones,
+            &rig.global_seqs,
+            (base_anim as usize, base_ms, base_ms),
+            (over_anim as usize, over_ms, over_ms),
+            weight,
+            &upper,
+        );
+        twist_pose(&rig.bones, &mut mats, twist_spine, twist_head);
+        (skin_vertices(model, &mats), skin_normals(model, &mats))
+    })
+}
+
+/// Shared copy-out for the no-billboard normals exports: the camera is not
+/// needed when no billboard bone is turned, so only the two vertex buffers are
+/// written.
+fn write_skinned_vertices_with_normals(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    out: *mut f32,
+    out_normals: *mut f32,
+    cap: u32,
+    pose: impl FnOnce(&M2Rig) -> (Vec<[f32; 3]>, Vec<[f32; 3]>),
+) -> u32 {
+    if world.is_null()
+        || model_path.is_null()
+        || out.is_null()
+        || out_normals.is_null()
+    {
+        return 0;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return 0;
+    };
+    let w = unsafe { &*world };
+    let Some(rig) = m2_rig_cached(&w.archives, p) else {
+        return 0;
+    };
+    let (verts, normals) = pose(&rig);
+    let n = verts.len().min(normals.len()).min(cap as usize);
+    // SAFETY: `[f32; 3]` rows are contiguous floats and both outputs hold
+    // `cap * 3` floats.
+    unsafe {
+        std::ptr::copy_nonoverlapping(verts.as_ptr() as *const f32, out, n * 3);
+        std::ptr::copy_nonoverlapping(normals.as_ptr() as *const f32, out_normals, n * 3);
+    }
+    n as u32
 }
 
 /// Whether the cached model has an authored billboard bone (shop-sign chains,
@@ -10493,10 +10622,17 @@ fn tex_workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
 
     STARTED.get_or_init(|| {
+        // Four, not two: a tile asks for its layer and submesh textures in one
+        // gather pass, and with two workers the queue outruns them so the host's
+        // material stage falls through to `bn_texture`, which decodes on the
+        // game thread. Measured on a Goldshire run: 1333 requests, 63 of them
+        // answered synchronously, 4.1 s of game-thread stalls (worst 190 ms for
+        // one 256x256). The pool exists to keep the game thread off the decode,
+        // so it is sized for the burst rather than for the idle case.
         let n = std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(2)
-            .clamp(1, 2);
+            .clamp(1, 4);
 
         for i in 0..n {
             let _ = std::thread::Builder::new()
@@ -10839,6 +10975,8 @@ thread_local! {
     /// The screen size the host last published through `bn_ui_set_screen_size`, kept across
     /// sessions so a VM seated after it answers `GetScreenWidth` from the host's root.
     static BN_UI_SCREEN: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
+    /// Temporary: the UI moves fed since the last button edge, to count what lands between them.
+    static BN_UI_MOVES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Seat the host's screen size into a fresh VM before its files load. The app takes the same seat
@@ -14113,6 +14251,17 @@ pub extern "C" fn bn_ui_mouse_move(x: f32, y: f32) -> u32 {
                     // hit is the world's: the cursor's world arm runs only while no player-UI frame
                     // holds the hover.
                     let hit = script.mouse_move(x, y);
+                    // Temporary: every move counted since the last button edge, plus the ones whose
+                    // point actually changed, to see what a real hand streams between press/release.
+                    BN_UI_MOVES.with(|m| m.set(m.get() + 1));
+                    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+                    let packed = ((x.to_bits() as i64) << 32) | (y.to_bits() as i64 & 0xffff_ffff);
+                    if LAST.swap(packed, std::sync::atomic::Ordering::Relaxed) != packed {
+                        let over = script.hit_test_name(x, y).unwrap_or_else(|| "-".to_owned());
+                        crate::net::walk_trace(format_args!(
+                            "ui-move x={x:.1} y={y:.1} hit={over}"
+                        ));
+                    }
                     let over_ui = hit.is_some_and(|id| !script.is_world_frame(id));
                     cursor::set_inputs(|i| i.over_ui = over_ui);
                     1u32
@@ -14170,7 +14319,18 @@ pub extern "C" fn bn_ui_mouse_button(
             let Some(script) = slot.as_mut() else {
                 return 0u32;
             };
+            // Temporary: what the VM's own hit map says is under this edge, before and after.
+            let hit_before = script.hit_test_name(x, y).unwrap_or_else(|| "-".to_owned());
             let taken = u32::from(script.mouse_button(x, y, name, down != 0));
+            crate::net::walk_trace(format_args!(
+                "ui-edge {} {} x={x:.1} y={y:.1} frame={} taken={} hit_after={} moves={}",
+                if down != 0 { "down" } else { "up" },
+                name,
+                hit_before,
+                taken,
+                script.hit_test_name(x, y).unwrap_or_else(|| "-".to_owned()),
+                BN_UI_MOVES.with(|m| m.replace(0)),
+            ));
             // The world's own channel: a press a frame captured starts no look session
             // (`player/camera.rs`'s `WorldMouse`), so the drag turns nothing. The release
             // answers with the click that channel settled.

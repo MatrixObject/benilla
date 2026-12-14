@@ -197,18 +197,28 @@ fn lock() -> std::sync::MutexGuard<'static, GossipState> {
     state().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The squared interaction distance (`INTERACTION_DISTANCE`, 5 yd): past it the client's
-/// own close core runs, so walking away shuts the frame without a click.
-const INTERACTION_RANGE_SQ: f32 = 25.0;
-
 /// Close the open menu when the player has left the NPC's interaction range, or when the
 /// NPC has left the stream (the reference answers "gone" the same way). Returns whether it
 /// closed; the owed `GOSSIP_CLOSED` then fires in [`feed`] on the same tick.
+///
+/// The range is `InteractWithNpc`'s own gate (`s_interactRangeSq`, `0xc4c28c` = 5.5555553²) —
+/// the same `SERVICE_RANGE_SQ` that let the hello out — so a menu the client was allowed to
+/// open can never be shut by a tighter test two lines later. A 5.0-yd version of this check
+/// closed the first conversation's menu while its `CMSG_NPC_TEXT_QUERY` (`0x17f`) was still
+/// out, and the record that landed afterwards only cached itself (`text_arrived` needs the
+/// latch's npc); the greeting voice had already played, so the attempt looked like a click
+/// that only makes noise.
 pub(crate) fn close_out_of_range() -> bool {
-    let npc = lock().npc;
-    if npc == 0 {
-        return false;
-    }
+    let npc = {
+        let st = lock();
+        // While the greeting is pending the reference's builder returns at `0x4e2068` with no write
+        // and no event; its only closes are the cache callback's failure (`0x4e216e`) and the
+        // explicit core, so a walk away mid-query keeps the menu the player asked for.
+        if st.npc == 0 || st.text_pending() {
+            return false;
+        }
+        st.npc
+    };
     let Some(own) = crate::net::ui_player().map(|p| p.pos) else {
         return false;
     };
@@ -216,7 +226,7 @@ pub(crate) fn close_out_of_range() -> bool {
         None => true,
         Some(pos) => {
             let d = [pos[0] - own[0], pos[1] - own[1], pos[2] - own[2]];
-            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > INTERACTION_RANGE_SQ
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > crate::cursor::SERVICE_RANGE_SQ
         }
     };
     if far {

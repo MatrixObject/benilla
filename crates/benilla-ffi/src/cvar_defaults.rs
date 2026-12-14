@@ -30,7 +30,11 @@ pub(crate) const DEFAULTS: &[(&str, &str)] = &[
     ("farclip", "350"),
     ("nearclip", "0.1"),
     ("deselectOnClick", "1"),
-    ("AutoInteract", "0"),
+    // Deviation: the reference registers "1" only on koKR and "0" elsewhere
+    // (`0x603368`-`0x603376`); this lane ships the walk-up on every locale, so one
+    // right-click on a distant NPC is a walk instead of a refusal. The stock Controls
+    // checkbox still turns it off.
+    ("AutoInteract", "1"),
     ("BlockTrades", "0"),
     ("autoSelfCast", "0"),
     ("cameraView", "1"),

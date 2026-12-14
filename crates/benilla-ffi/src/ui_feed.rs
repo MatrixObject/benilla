@@ -4124,7 +4124,7 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
             net::push_event(format!("react|{victim}|{anim}|{}", u8::from(full)));
         }
     }
-    // Walking out of the NPC's 5-yard interaction range closes the menu the way the
+    // Walking out of the NPC's interaction range (`0xc4c28c`) closes the menu the way the
     // client's own close core does; the owed GOSSIP_CLOSED then fires below on this tick.
     if crate::gossip_vm::close_out_of_range() {
         ui_changed = true;

@@ -2295,9 +2295,14 @@ struct Shared {
     /// The latched click refusal: code 1 past the service range, 2 the healer
     /// refusing a corpse, with the time its next line is due and the lines left.
     /// The reference stays silent here because it walks up first
-    /// (`CanAutoInteract 0x60f900`); this lane has no approach, so the stock line
-    /// says what the walk would have done. A click that reaches a service clears it.
+    /// (`CanAutoInteract 0x60f900`); that walk runs only with `AutoInteract` on, so past it without
+    /// the option the stock line says what the walk would have done. A click that reaches a service
+    /// clears it.
     click_refusal: Mutex<Option<(u8, std::time::Instant, u8)>>,
+    /// The talk walk `bn_net_unit_click` asked the mover for: `StartAutoMoveToObject(&guid, 5)`
+    /// (`0x611130`), one cell like the reference's mode `0xc4d888`, so a newer click replaces it.
+    /// The mover takes it on its next tick and owes the service at the stop (`0x60fa20`).
+    talk_walk: Mutex<u64>,
     /// Our body's main-hand swing clip ([`swing_anim_main`]), resolved when the
     /// server starts our attack and again on a local swing press. The reference
     /// re-reads the armed main hand at each swing; the weapon cannot change
@@ -2536,6 +2541,7 @@ fn shared() -> &'static Shared {
         stop_in_flight: AtomicU32::new(0),
         swing_refusal: Mutex::new(None),
         click_refusal: Mutex::new(None),
+        talk_walk: Mutex::new(0),
         self_swing_anim: AtomicU32::new(16),
         stand_state_update: AtomicU32::new(0),
         level_up_gains: Mutex::new(Vec::new()),
@@ -4964,7 +4970,10 @@ fn run_world(
     rx: &std::sync::mpsc::Receiver<Cmd>,
     sh: &Shared,
 ) -> WorldExit {
-    let _ = session.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    // A command waits for this deadline to expire before it drains, so the deadline is the
+    // outbound latency: a right-click costs two sequential writes (the hello, then the greeting's
+    // text query) and each paid up to the full window. The reference pumps its queue once a frame.
+    let _ = session.set_read_timeout(Some(std::time::Duration::from_millis(20)));
 
     // A fresh world session owns fresh markers: the previous session's answers name objects that
     // are gone, as the app's cached statuses die with their entities.
@@ -5179,6 +5188,7 @@ fn run_world(
                     let _ = session.buy_bank_slot(npc);
                 }
                 Ok(Cmd::NpcTextQuery { text_id, npc }) => {
+                    lat("textquery sent");
                     let _ = session.send_body(
                         benilla_protocol::messages::opcode::CMSG_NPC_TEXT_QUERY,
                         &benilla_protocol::messages::npc_text_query(text_id, npc),
@@ -5326,6 +5336,7 @@ fn run_world(
                     let _ = session.questgiver_hello(npc);
                 }
                 Ok(Cmd::GossipHello(npc)) => {
+                    lat("hello sent");
                     let _ = session.send_body(
                         benilla_protocol::messages::opcode::CMSG_GOSSIP_HELLO,
                         &benilla_protocol::messages::gossip_hello(npc),
@@ -7868,6 +7879,7 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             options,
             quests,
         } => {
+            lat("gossip recv");
             let mut giver = BnNetGiver {
                 npc: *npc,
                 // The gossip latch records only which NPC has a window and what its rows are: a
@@ -7907,6 +7919,7 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             sh.event(format!("giver|open|{}|{}", npc, count));
         }
         ServerPacket::NpcText { text_id, blocks } => {
+            lat("npctext recv");
             let open = crate::gossip_vm::npc();
             let gender = if open == 0 {
                 0
@@ -9143,6 +9156,7 @@ fn service_send(npc_flags: u32, quest_status: Option<u32>) -> Option<u32> {
 /// Queue one click command and answer with the `bn_net_send` kind the host logs it under, or 0
 /// when the session thread is not there to take it.
 fn queued(cmd: Cmd, kind: u32) -> u32 {
+    lat(&format!("queued kind {kind}"));
     if send_cmd(cmd) {
         kind
     } else {
@@ -9150,15 +9164,163 @@ fn queued(cmd: Cmd, kind: u32) -> u32 {
     }
 }
 
+/// The service arm of the click ladder (`0x5f0130`'s tail, once the reach gate passes): the first
+/// matching NPC flag picks the service, gated by the cached quest status. Returns the kind queued,
+/// or 3 for a select alone. Both a settled right-click and the talk walk that the reach gate armed
+/// run through here, so walking up arrives at the same window the click would have opened.
+fn service_arm(guid: u64, npc_flags: u32) -> u32 {
+    let hello = service_send(npc_flags, ui_quest_status(guid));
+    if hello.is_some() {
+        clear_click_refusal();
+    }
+    match hello {
+        Some(34) => queued(Cmd::GossipHello(guid), 34),
+        Some(18) => queued(Cmd::GiverHello(guid), 18),
+        Some(28) => queued(Cmd::VendorList(guid), 28),
+        Some(37) => queued(Cmd::BankerActivate(guid), 37),
+        // The ghost's healer arm (`0x5f03bc` into `SpiritHealerDialog` `0x5df730`), after every
+        // arm the ladder tests above it: it queues no packet, it only announces the dialog.
+        _ if npc_flags & npc_flags::SPIRITHEALER != 0
+            && ui_player().is_some_and(|p| p.ghost != 0) =>
+        {
+            clear_click_refusal();
+            ask_spirit_healer(guid);
+            3
+        }
+        // The same NPC answers nothing to a corpse, which is the state a player who
+        // has not released into a spirit is in. The reference has no line for it
+        // because its healer is not clickable there; ours is, so the stock
+        // `You are dead!` says why the click did nothing.
+        _ if npc_flags & npc_flags::SPIRITHEALER != 0
+            && ui_player().is_some_and(|p| p.dead != 0 && p.ghost == 0) =>
+        {
+            latch_click_refusal(2);
+            3
+        }
+        _ => 3,
+    }
+}
+
+/// Talk stops at half the 5.5556 yd service reach (`0x60e680`), so the walk leaves no doubt about
+/// the range gate when it runs the verb.
+const TALK_STOP: f32 = 5.555_555_3 * 0.5;
+/// No approach starts or lasts at 80 yd or more: the modes 5-7, 9 and 10 rows of `0x860a58`, read by
+/// `0x60e5d1`.
+const APPROACH_LEASH_SQ: f32 = 6400.0;
+/// `UNIT_FLAG_TAXI_FLIGHT`: a unit riding a flight carries no talk (`0x610f13`).
+const UNIT_FLAG_TAXI_FLIGHT: u32 = 0x0010_0000;
+
+/// The talk walk's arm (`StartAutoMoveToObject(&guid, 5)`, `0x611130`): `CanAutoInteract`
+/// (`0x60f900`) is the `AutoInteract` option the stock Controls panel owns - off by default outside
+/// koKR (`0x603368`-`0x603376`) - plus a live body of our own, and the leash. Stores the guid in the
+/// one cell the mover reads, so arming a walk ends any walk already in it.
+fn start_talk_walk(guid: u64, unit: &UiUnitRec) -> bool {
+    let no = |why: &str| {
+        walk_trace(format_args!("arm refused {why}"));
+        false
+    };
+    if crate::video_cvar("AutoInteract").as_deref() != Some("1") {
+        return no("AutoInteract off");
+    }
+    let Some(own) = ui_player() else {
+        return no("no player row");
+    };
+    if own.dead != 0 {
+        return no("own dead");
+    }
+    let d2 = crate::cursor::dist_sq(unit.pos, own.pos);
+    if d2.is_finite() && d2 >= APPROACH_LEASH_SQ {
+        return no("leash at arm");
+    }
+    *shared().talk_walk.lock().unwrap_or_else(|e| e.into_inner()) = guid;
+    walk_trace(format_args!("arm guid={guid} d2={d2:.1}"));
+    true
+}
+
+/// The mover's read of the armed walk: takes the cell, since the body owns the steering from there.
+pub(crate) fn take_talk_walk() -> u64 {
+    let sh = shared();
+    let mut cell = sh.talk_walk.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *cell)
+}
+
+/// Temporary trace for the live walk proof (stderr never reaches the host log).
+pub(crate) fn walk_trace(args: std::fmt::Arguments) {
+    use std::io::Write;
+    static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ms = CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(r"D:\bnlogs\bnwalk.log")
+    {
+        let _ = writeln!(f, "{ms:9.1} {args}");
+    }
+}
+/// Temporary: the gossip latency ladder, click -> hello -> menu -> text -> window.
+pub(crate) fn lat(msg: &str) {
+    walk_trace(format_args!("lat {msg}"));
+}
+static WALK_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// One frame of the talk walk, from the body's own feet: the unit's live pose to steer to, or
+/// `None` when the walk is over. It ends without a service when the unit is gone, dead, or riding a
+/// taxi (`0x610f13`-`0x610f40`) or when it has leashed past 80 yd, and it runs the hello owed at the
+/// stop (the pending dispatcher `0x60fa20`).
+///
+/// Deviation: the reference measures the arrive distance in 3D (`0x610add`-`0x610b07`); this uses the
+/// ground plane against the server row, the same pair of positions the reach gate refused the click
+/// with, so arriving cannot disagree with the gate that armed the walk.
+pub(crate) fn talk_walk_frame(own: [f32; 3], guid: u64) -> Option<[f32; 3]> {
+    let Some(unit) = ui_unit(guid) else {
+        walk_trace(format_args!("gone own=({:.1},{:.1})", own[0], own[1]));
+        return None;
+    };
+    let at = ui_unit_pose(guid).unwrap_or(unit.pos);
+    let dead = unit.fields.unit_is_dead();
+    let taxi = unit.fields.unit_flags() & UNIT_FLAG_TAXI_FLIGHT != 0;
+    let flat = |a: [f32; 3], b: [f32; 3]| {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        (dx * dx + dy * dy).sqrt()
+    };
+    let pose_d = flat(at, own);
+    let row_d = flat(unit.pos, own);
+    let row_d2 = crate::cursor::dist_sq(unit.pos, own);
+    let tick = WALK_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if tick % 15 == 0 {
+        walk_trace(format_args!(
+            "t{tick} pose_d={pose_d:.2} row_d={row_d:.2} stop={TALK_STOP:.3} \
+             gate={}",
+            row_d2.is_finite() && row_d2 > crate::cursor::SERVICE_RANGE_SQ,
+        ));
+    }
+    if dead || taxi {
+        walk_trace(format_args!("end dead={dead} taxi={taxi}"));
+        return None;
+    }
+    if row_d <= TALK_STOP {
+        let kind = service_arm(guid, unit.fields.unit_npc_flags());
+        walk_trace(format_args!("arrive row_d={row_d:.2} pose_d={pose_d:.2} kind={kind}"));
+        return None;
+    }
+    if row_d2.is_finite() && row_d2 >= APPROACH_LEASH_SQ {
+        walk_trace(format_args!("leash row_d={row_d:.1}"));
+        return None;
+    }
+    Some(at)
+}
+
+
+///
+/// Returns the `bn_net_send` kind queued for the branch (2 attack, 4 loot, 5 use, 18/28/34/37 a
+/// service hello), or 3 for a select alone. An unresolved faction is read as hostile, the way the
+/// reference reads a data gap: a missing DBC row must never cost the player their swing.
 /// The world click's whole gesture on a picked object, which is the middle layer's decision, not
 /// the host's: `button` 0 = left, 1 = right, as the settled click of `bn_ui_mouse_button`'s bits 2
 /// and 3 reports it. The left button selects and nothing else (`0x493540`); the right one selects
 /// first (`0x492820`) and then runs the unit dispatcher's branch (`0x60bea0`): the loot fork for a
 /// corpse, `CanAttack` for anything hostile, else the service ladder.
-///
-/// Returns the `bn_net_send` kind queued for the branch (2 attack, 4 loot, 5 use, 18/28/34/37 a
-/// service hello), or 3 for a select alone. An unresolved faction is read as hostile, the way the
-/// reference reads a data gap: a missing DBC row must never cost the player their swing.
 #[no_mangle]
 pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
     let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
@@ -9235,49 +9397,25 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
     let npc_flags = unit.fields.unit_npc_flags();
     // The service gate of `InteractWithNpc` (`0x5f0130`): centre to centre, squared, against
     // `s_interactRangeSq` (`0xc4c28c`). Beyond it the reference sends nothing - it only walks up
-    // first when `walk` is set, which is `CanAutoInteract` (`0x60f900`), and benilla has no approach
-    // in this lane yet - and a NaN distance passes the way it does there. A player with no
-    // position is a data gap, and the verb is not lost to it.
+    // first when `walk` is set, which is `CanAutoInteract` (`0x60f900`) - and a NaN distance passes
+    // the way it does there. A player with no position is a data gap, and the verb is not lost to it.
     let own_pos = ui_player().map(|player| player.pos);
     if own_pos.is_some_and(|own| {
         let d2 = crate::cursor::dist_sq(unit.pos, own);
         d2.is_finite() && d2 > crate::cursor::SERVICE_RANGE_SQ
     }) {
+        // The `walk` leg (`StartAutoMoveToObject(&guid, 5)`, `0x611130`): the service runs at the
+        // stop, so one click on a distant NPC is a walk rather than a refusal. With the option off
+        // there is no walk to start.
+        if start_talk_walk(guid, &unit) {
+            return 3;
+        }
         // Deviation from the reference, which walks the player up instead of
         // saying anything: the line is the stock too-far one the error frame owns.
         latch_click_refusal(1);
         return 3;
     }
-    let hello = service_send(npc_flags, ui_quest_status(guid));
-    if hello.is_some() {
-        clear_click_refusal();
-    }
-    match hello {
-        Some(34) => queued(Cmd::GossipHello(guid), 34),
-        Some(18) => queued(Cmd::GiverHello(guid), 18),
-        Some(28) => queued(Cmd::VendorList(guid), 28),
-        Some(37) => queued(Cmd::BankerActivate(guid), 37),
-        // The ghost's healer arm (`0x5f03bc` into `SpiritHealerDialog` `0x5df730`), after every
-        // arm the ladder tests above it: it queues no packet, it only announces the dialog.
-        _ if npc_flags & npc_flags::SPIRITHEALER != 0
-            && ui_player().is_some_and(|p| p.ghost != 0) =>
-        {
-            clear_click_refusal();
-            ask_spirit_healer(guid);
-            3
-        }
-        // The same NPC answers nothing to a corpse, which is the state a player who
-        // has not released into a spirit is in. The reference has no line for it
-        // because its healer is not clickable there; ours is, so the stock
-        // `You are dead!` says why the click did nothing.
-        _ if npc_flags & npc_flags::SPIRITHEALER != 0
-            && ui_player().is_some_and(|p| p.dead != 0 && p.ghost == 0) =>
-        {
-            latch_click_refusal(2);
-            3
-        }
-        _ => 3,
-    }
+    service_arm(guid, npc_flags)
 }
 
 /// The open loot window as the host draws it. Returns 1 while a window is open

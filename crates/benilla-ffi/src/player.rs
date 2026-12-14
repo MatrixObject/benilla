@@ -1896,6 +1896,11 @@ pub struct Player {
     /// deep breach hops and re-latches instead of flying a whole land arc.
     swim_hop_s: f32,
     input: Input,
+    /// The talk walk taken from the click's `StartAutoMoveToObject(&guid, 5)` (`0x611130`): the body
+    /// walks to a unit past the service reach and the service runs at the stop (`0x60fa20`). 0 is no
+    /// walk. The player's own movement axes cancel it (`0x60fb60`), as does a target that dies,
+    /// leaves on a taxi, or leashes past 80 yd (`0x60e5d1`).
+    talk_walk: u64,
     jump_was_down: bool,
     /// Camera yaw in the UE convention (0 = +X, clockwise positive) and pitch
     /// up-positive, radians.
@@ -1939,6 +1944,9 @@ pub struct Player {
     /// The stock UI's held movement (forward, strafe, turn) while a binding owns
     /// the axes: `None` hands them back to the host's raw key state.
     ui_input: Option<[f32; 3]>,
+    /// The host's raw movement axes as last forwarded by `bn_player_input`, kept apart from
+    /// `input` so a synthetic leg can tell a hand on the keys from its own write.
+    host_axes: [f32; 3],
     /// A `Jump()` binding's one-shot, spent on the next tick.
     ui_jump: bool,
     /// Held swim vertical command from the binding layer, independent of roam's raw axis.
@@ -2107,6 +2115,7 @@ impl Player {
             swimming: false,
             swim_hop_s: f32::MAX,
             input: Input::default(),
+            talk_walk: 0,
             jump_was_down: false,
             // UE yaw of "facing +X" is 0; looking down the +X axis in WoW.
             cam_yaw: 0.0,
@@ -2127,6 +2136,7 @@ impl Player {
             dead: false,
             overlay_weight: 0.0,
             ui_input: None,
+            host_axes: [0.0; 3],
             ui_jump: false,
             ui_vertical: 0.0,
             sit_ask: false,
@@ -4467,6 +4477,47 @@ impl Player {
         true
     }
 
+    /// One frame of the talk walk (`0x611130`'s mode 5): the player's own axes end it before any
+    /// synthetic one is read (`0x60fb60`), and while it holds the body turns onto the unit and then
+    /// holds forward. The turn is capped to what the frame can spend, so the body lines up on the
+    /// bearing instead of orbiting it; the reference turns at `automoveturnspeed*` (800/1200 deg/s),
+    /// which is past this mover's own key rate.
+    fn tick_talk_walk(&mut self, dt: f32) {
+        if self.talk_walk == 0 {
+            self.talk_walk = crate::net::take_talk_walk();
+        }
+        let guid = self.talk_walk;
+        if guid == 0 {
+            return;
+        }
+        // The hand is judged on its own sources (`0x60fb60` runs from the keydown), never on
+        // `input`, which this walk writes too: reading the merged axes here made the walk's own
+        // forward cancel it on the next frame, so the body stuttered instead of approaching.
+        let hands = self.ui_input.is_some_and(|[f, s, _]| f != 0.0 || s != 0.0)
+            || self.host_axes[0] != 0.0
+            || self.host_axes[1] != 0.0
+            || self.host_axes[2] != 0.0
+            || self.input.jump;
+        self.input.forward = 0.0;
+        self.input.turn = 0.0;
+        if hands {
+            crate::net::walk_trace(format_args!("cancel ui={:?} host={:?}", self.ui_input, self.host_axes));
+            self.talk_walk = 0;
+            return;
+        }
+        let Some(at) = crate::net::talk_walk_frame(self.pos, guid) else {
+            self.talk_walk = 0;
+            return;
+        };
+        let bearing = (at[1] - self.pos[1]).atan2(at[0] - self.pos[0]);
+        let delta = wrap_pi(bearing - self.yaw);
+        if delta.abs() > 0.05 {
+            self.input.turn = (delta / (TURN_RATE * TURN_RATE_MOVING * dt)).clamp(-1.0, 1.0);
+            return;
+        }
+        self.input.forward = 1.0;
+    }
+
     /// One frame: integrate benilla's locomotion, resolve the floor, then place
     /// the camera. `dt` is clamped like the client's frame slice.
     fn tick(&mut self, dt: f32) {
@@ -4497,6 +4548,7 @@ impl Player {
         if self.dead {
             // A corpse neither walks nor jumps; the camera still follows.
             self.input = Input::default();
+            self.talk_walk = 0;
             self.vel = [0.0; 3];
             self.attack_left = 0.0;
             self.ui_jump = false;
@@ -4517,6 +4569,7 @@ impl Player {
                 self.input.jump = true;
                 self.ui_jump = false;
             }
+            self.tick_talk_walk(dt);
         }
         if self.fly {
             self.tick_fly(dt, looking);
@@ -5986,6 +6039,7 @@ pub extern "C" fn bn_player_input(
     p.input.forward = forward;
     p.input.strafe = strafe;
     p.input.turn = turn;
+    p.host_axes = [forward, strafe, turn];
     p.input.jump = jump != 0;
     p.input.walk = walk != 0;
     p.input.up = up;
