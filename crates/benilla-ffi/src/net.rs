@@ -4688,6 +4688,7 @@ fn worker(
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 crate::gossip_vm::clear_session();
+                crate::guild::clear_session();
                 crate::battlefield_vm::clear_session();
                 crate::quest_log_vm::clear_session();
                 // An open trainer window ends with the session, as the app's `Disconnected`
