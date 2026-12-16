@@ -477,6 +477,8 @@ mod social;
 
 mod battlefield_vm;
 mod gossip_vm;
+/// The guild charter, its signers and the tabard/emblem vendor (`GuildBank`-side windows), in the host lane.
+mod guild;
 mod quest_log_vm;
 
 // ---- The ground ring under the selected unit: footprint, fade and selector colour ----

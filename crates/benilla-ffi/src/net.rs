@@ -1954,6 +1954,52 @@ pub(crate) enum Cmd {
         vendor: u64,
         item_guid: u64,
     },
+    /// `CMSG_PETITION_SHOWLIST` (`0x1BB`, client `0x5f0130`'s petitioner arm): the registrar's
+    /// answer (`SMSG_PETITION_SHOWLIST`) is what opens `GuildRegistrarFrame`.
+    PetitionShowList(u64),
+    /// `CMSG_PETITION_BUY` (`0x1BD`, `BuyGuildCharter` `0x4f4f30`): the registrar latched at
+    /// `[0xbdceb0]`, not the target, plus the validated charter name.
+    PetitionBuy {
+        npc: u64,
+        name: String,
+    },
+    /// `CMSG_PETITION_SHOW_SIGNATURES` (`0x1BE`): open a charter's signature list.
+    PetitionShowSignatures(u64),
+    /// `CMSG_PETITION_SIGN` (`0x1C0`, `SignPetition` `0x4f46d9`): the wire byte defaults to 1.
+    PetitionSign {
+        item: u64,
+        byte: i8,
+    },
+    /// `CMSG_PETITION_QUERY` (`0x1C6`): a charter's record, asked once per petition id.
+    PetitionQuery {
+        petition_id: u32,
+        item: u64,
+    },
+    /// `CMSG_PETITION_RENAME` (`0x2C1`, `RenamePetition` `0x4f48d0`).
+    PetitionRename {
+        item: u64,
+        name: String,
+    },
+    /// `MSG_PETITION_DECLINE` outbound (`0x1C2`, `ClosePetition` `0x4f3f60`'s leg at `0x4f3fb5`).
+    PetitionDecline(u64),
+    /// `CMSG_OFFER_PETITION` (`0x1C3`, `OfferPetition` `0x4f4839`).
+    OfferPetition {
+        item: u64,
+        player: u64,
+    },
+    /// `CMSG_TURN_IN_PETITION` (`0x1C4`, `TurnInGuildCharter` `0x5ef2b0`'s scan then send).
+    TurnInPetition(u64),
+    /// `MSG_TABARDVENDOR_ACTIVATE` outbound (`0x1F2`, `GetTabardInfo`'s send leg `0x5e00e0`).
+    TabardVendorActivate(u64),
+    /// `MSG_SAVE_GUILD_EMBLEM` outbound (`0x1F1`, `Save` `0x5e03f0`): the vendor then the five design
+    /// slots in `TABARD_COUNTS` order.
+    SaveGuildEmblem {
+        vendor: u64,
+        design: [u32; 5],
+    },
+    /// `CMSG_GUILD_QUERY` (`0x054`): our guild's record, which carries the designed tabard's five
+    /// slots (`-1` each until one is saved).
+    GuildQuery(u32),
     /// `CMSG_CHAR_CREATE` at the character park; the roster is re-asked on
     /// success (the server streams a fresh `SMSG_CHAR_ENUM` first).
     CharCreateReq(CharCreateReq),
@@ -4696,6 +4742,7 @@ fn worker(
                                 sh.self_guid.store(0, Ordering::SeqCst);
                                 sh.mover_ready.store(0, Ordering::SeqCst);
                                 crate::gossip_vm::clear_session();
+                                crate::guild::clear_session();
                                 crate::battlefield_vm::clear_session();
                                 crate::quest_log_vm::clear_session();
                                 set_logout_pending(false);
@@ -4736,6 +4783,7 @@ fn worker(
                                 sh.self_guid.store(0, Ordering::SeqCst);
                                 sh.mover_ready.store(0, Ordering::SeqCst);
                                 crate::gossip_vm::clear_session();
+                                crate::guild::clear_session();
                                 crate::battlefield_vm::clear_session();
                                 crate::quest_log_vm::clear_session();
                                 set_logout_pending(false);
@@ -5818,6 +5866,80 @@ fn run_world(
                         sh.event(format!("error|vendor|repair|{e}"));
                     }
                     sh.event(format!("vendor|repair|{vendor}|{item_guid}"));
+                }
+                // The guild family (`benilla-app/src/ui_petition`, `ui_tabard.rs` ported): the
+                // builders own the bodies, so each arm is one `send_body`.
+                Ok(Cmd::PetitionShowList(npc)) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_PETITION_SHOWLIST,
+                        &benilla_protocol::messages::petition_show_list(npc),
+                    );
+                }
+                Ok(Cmd::PetitionBuy { npc, name }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_PETITION_BUY,
+                        &benilla_protocol::messages::petition_buy(npc, &name),
+                    );
+                }
+                Ok(Cmd::PetitionShowSignatures(item)) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_PETITION_SHOW_SIGNATURES,
+                        &benilla_protocol::messages::petition_show_signatures(item),
+                    );
+                }
+                Ok(Cmd::PetitionSign { item, byte }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_PETITION_SIGN,
+                        &benilla_protocol::messages::petition_sign(item, byte),
+                    );
+                }
+                Ok(Cmd::PetitionQuery { petition_id, item }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_PETITION_QUERY,
+                        &benilla_protocol::messages::petition_query(petition_id, item),
+                    );
+                }
+                Ok(Cmd::PetitionRename { item, name }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::MSG_PETITION_RENAME,
+                        &benilla_protocol::messages::petition_rename(item, &name),
+                    );
+                }
+                Ok(Cmd::PetitionDecline(item)) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::MSG_PETITION_DECLINE,
+                        &benilla_protocol::messages::petition_decline(item),
+                    );
+                }
+                Ok(Cmd::OfferPetition { item, player }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_OFFER_PETITION,
+                        &benilla_protocol::messages::offer_petition(item, player),
+                    );
+                }
+                Ok(Cmd::TurnInPetition(item)) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_TURN_IN_PETITION,
+                        &benilla_protocol::messages::turn_in_petition(item),
+                    );
+                }
+                Ok(Cmd::TabardVendorActivate(npc)) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::MSG_TABARDVENDOR_ACTIVATE,
+                        &benilla_protocol::messages::tabard_vendor_activate(npc),
+                    );
+                }
+                Ok(Cmd::SaveGuildEmblem { vendor, design }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::MSG_SAVE_GUILD_EMBLEM,
+                        &benilla_protocol::messages::save_guild_emblem(vendor, design),
+                    );
+                }
+                Ok(Cmd::GuildQuery(guild_id)) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_GUILD_QUERY,
+                        &benilla_protocol::messages::guild_query(guild_id),
+                    );
                 }
                 // The game menu's leaving. `Logout` is the ask, not the exit: the server
                 // owns the answer (`SMSG_LOGOUT_RESPONSE`, then `SMSG_LOGOUT_COMPLETE` when
@@ -8527,6 +8649,49 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
             sh.stand_state_update
                 .store(u32::from(*state) + 1, Ordering::SeqCst);
         }
+        // ---- guild registrar, charter, tabard ----
+        // The state lives in `guild`'s session; the feed turns its edges into events, the same
+        // shape the mail lane uses.
+        ServerPacket::PetitionShowList(list) => {
+            crate::guild::on_show_list(list.clone());
+            sh.event(format!("guild|showlist|{}", list.entries.len()));
+        }
+        ServerPacket::PetitionShowSignatures(sigs) => {
+            crate::guild::on_show_signatures(sigs.clone());
+            sh.event(format!("guild|signatures|{}", sigs.signatures.len()));
+        }
+        ServerPacket::PetitionQueryResponse(resp) => {
+            crate::guild::on_query_response(resp.clone());
+            sh.event(format!("guild|query|{}", resp.petition_id));
+        }
+        ServerPacket::PetitionSignResults(results) => {
+            crate::guild::on_sign_results(results.clone());
+            sh.event(format!("guild|sign|{}|{}", results.player, results.result));
+        }
+        ServerPacket::TurnInPetitionResults { result } => {
+            crate::guild::on_turn_in_results(*result);
+            sh.event(format!("guild|turnin|{result}"));
+        }
+        ServerPacket::PetitionDeclined { player } => {
+            crate::guild::on_declined(*player);
+            sh.event(format!("guild|declined|{player}"));
+        }
+        ServerPacket::PetitionRenamed(rename) => {
+            crate::guild::on_renamed(rename.clone());
+            sh.event(format!("guild|renamed|{}", rename.item));
+        }
+        ServerPacket::TabardVendorActivate(npc) => {
+            crate::guild::on_tabard_activate(*npc);
+            sh.event(format!("guild|tabard-open|{npc}"));
+        }
+        ServerPacket::SaveGuildEmblemResult(result) => {
+            crate::guild::on_save_emblem(*result);
+            sh.event(format!("guild|emblem|{result}"));
+        }
+        ServerPacket::GuildQueryResponse(resp) => {
+            crate::guild::on_guild_query(resp.clone());
+            sh.event(format!("guild|guild-query|{}", resp.guild_id));
+        }
         _ => {}
     }
 }
@@ -9121,6 +9286,8 @@ mod npc_flags {
     pub const QUESTGIVER: u32 = 0x2;
     pub const VENDOR: u32 = 0x4;
     pub const BANKER: u32 = 0x100;
+    pub const PETITIONER: u32 = 0x200;
+    pub const TABARDDESIGNER: u32 = 0x400;
     pub const TRAINER: u32 = 0x10;
     pub const SPIRITHEALER: u32 = 0x20;
 }
@@ -9137,8 +9304,9 @@ fn questgiver_has_quest(status: Option<u32>) -> bool {
 
 /// The first-match-wins NPC-service ladder (`click.rs`'s `service_arm` over `0x5f0130`),
 /// projected onto the kinds this kernel sends: gossip `34`, questgiver `18`, vendor `28`, banker
-/// `37`. The other higher bits (taxi, trainer, binder, stable) have no verb here. Bit 5's "verb"
-/// is the XP-loss dialog: `bn_net_unit_click` takes that arm itself, because it needs no packet.
+/// `37`, petitioner `39`, tabard designer `40`. The other higher bits (taxi, trainer, binder,
+/// stable) have no verb here. Bit 5's "verb" is the XP-loss dialog: `bn_net_unit_click` takes that
+/// arm itself, because it needs no packet.
 fn service_send(npc_flags: u32, quest_status: Option<u32>) -> Option<u32> {
     if npc_flags & npc_flags::GOSSIP != 0 {
         Some(34)
@@ -9148,6 +9316,10 @@ fn service_send(npc_flags: u32, quest_status: Option<u32>) -> Option<u32> {
         Some(28)
     } else if npc_flags & npc_flags::BANKER != 0 {
         Some(37)
+    } else if npc_flags & npc_flags::PETITIONER != 0 {
+        Some(39)
+    } else if npc_flags & npc_flags::TABARDDESIGNER != 0 {
+        Some(40)
     } else {
         None
     }
@@ -9178,6 +9350,10 @@ fn service_arm(guid: u64, npc_flags: u32) -> u32 {
         Some(18) => queued(Cmd::GiverHello(guid), 18),
         Some(28) => queued(Cmd::VendorList(guid), 28),
         Some(37) => queued(Cmd::BankerActivate(guid), 37),
+        // The two guild bits, in the reference's own order: the petitioner answers the showlist
+        // with `SMSG_PETITION_SHOWLIST`, the tabard designer with `MSG_TABARDVENDOR_ACTIVATE`.
+        Some(39) => crate::guild::note_registrar_click(guid),
+        Some(40) => crate::guild::note_tabard_click(guid),
         // The ghost's healer arm (`0x5f03bc` into `SpiritHealerDialog` `0x5df730`), after every
         // arm the ladder tests above it: it queues no packet, it only announces the dialog.
         _ if npc_flags & npc_flags::SPIRITHEALER != 0

@@ -1844,6 +1844,17 @@ fn fire_error(script: &mut UiScript, key: &str) {
     fire(script, "UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
 }
 
+/// The same error frame for a `_S` row: the `GlobalStrings` template with its single `%s` filled
+/// from `name`. The petition family's lines name a player.
+pub(crate) fn fire_line(script: &mut UiScript, key: &str, name: Option<&str>) {
+    let text = localized_label(script, key).unwrap_or_else(|| key.to_string());
+    let text = match name {
+        Some(name) => text.replace("%s", name),
+        None => text,
+    };
+    fire(script, "UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
+}
+
 /// Diff one token's snapshot and fire the field events its change implies, once each.
 fn fire_unit_diff(script: &mut UiScript, token: &str, old: &Watch, new: &Watch) {
     if old.health != new.health {
@@ -4138,6 +4149,11 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     if crate::battlefield_vm::feed(script, maps, net::ui_player().map(|player| player.pos)) {
         ui_changed = true;
     }
+    // The registrar, the charter window and the tabard designer, on the same tick. The close
+    // latches drain first: both passes take the session lock, which is not reentrant.
+    if crate::guild::feed_close(script) | crate::guild::feed(script) {
+        ui_changed = true;
+    }
     CATS.with(|c| {
         let cats = c.borrow();
         // The bag buttons' item animation: `ITEM_PUSH` fires once the pushed item's template has
@@ -4347,6 +4363,12 @@ pub(crate) fn intents(script: &mut UiScript) {
                 let Some(template) = net::ui_item_template(item.entry) else {
                     continue;
                 };
+                // The same charter rung the bag click takes (`0x5d8f95`): a charter on the bar opens
+                // the signature panel, it casts nothing.
+                if crate::guild::is_charter(&template) {
+                    crate::guild::use_charter(item.guid);
+                    continue;
+                }
                 // The toggle-cancel arm (`0x5d9234`-`0x5d9246`): the item's ON_USE spell is live
                 // as a cancelable active-icon aura, so the press sends `CMSG_CANCEL_AURA` and
                 // casts nothing — a mount item clicked while mounted dismounts.
@@ -4655,6 +4677,8 @@ pub(crate) fn intents(script: &mut UiScript) {
     container_moves(script);
 
     giver_intents(script);
+    // The charter and tabard verbs the stock `PetitionFrame`/`TabardFrame` just queued.
+    crate::guild::intents(script);
     let maps = unsafe { world_ptr().as_ref() }.and_then(|world| world.maps.as_ref());
     crate::battlefield_vm::drain(script, maps);
 
@@ -5711,6 +5735,12 @@ fn container_use(use_: &ContainerUse) {
             let Some(template) = net::ui_item_template(item.entry) else {
                 return;
             };
+            // The charter rung of `CGItem::Use` (`0x5d8f95`): a guild charter is not cast, it is
+            // opened, so the click sends `CMSG_PETITION_SHOW_SIGNATURES` for the item instead.
+            if crate::guild::is_charter(&template) {
+                crate::guild::use_charter(use_.guid);
+                return;
+            }
             // The toggle-cancel arm (`0x5d9234`-`0x5d9246`): the ON_USE spell live as a
             // cancelable active-icon aura turns the click into `CMSG_CANCEL_AURA`, so the bag's
             // mount item clicked while mounted dismounts instead of re-casting.
