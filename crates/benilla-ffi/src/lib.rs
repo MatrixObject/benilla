@@ -12041,13 +12041,20 @@ const UI_DUMP_STEP_LUA: &str = r##"
     -- dropdowns hang outside it, so rooting at `UIParent` alone loses the world map.
     local root_budget = budget
     if root_budget < 1024 then root_budget = 1024 end
+    if type(BN_DUMP_ROOTS) ~= "table" then BN_DUMP_ROOTS = {} end
     local f = BN_DUMP_CURSOR
     while f and n < root_budget do
-        if f:GetParent() == nil then table.insert(stack, f) end
+        if f:GetParent() == nil then table.insert(BN_DUMP_ROOTS, f) end
+        BN_DUMP_LASTFRAME = f
         f = EnumerateFrames(f)
         n = n + 1
     end
     BN_DUMP_CURSOR = f
+    -- The sweep is over for this dump: hand the walk the whole cached root list.
+    if f == nil and not BN_DUMP_SEEDED then
+        BN_DUMP_SEEDED = 1
+        for i = 1, table.getn(BN_DUMP_ROOTS) do table.insert(stack, BN_DUMP_ROOTS[i]) end
+    end
     if f == nil then
         while table.getn(stack) > 0 and n < budget do
             local g = table.remove(stack)
@@ -12280,8 +12287,14 @@ pub extern "C" fn bn_ui_dump_begin() -> u32 {
                 dump_dirty_table(&dirty)
             };
 
+            // The parentless-root list is cached across dumps: the pool is walked
+            // in ascending frame id = creation order, so only frames appended
+            // since the previous sweep can be new roots, and the sweep resumes
+            // after the last frame it saw (`bfb947059` on the 3.3.5a side). A root
+            // that no longer answers IsVisible, or a cursor frame that has been
+            // destroyed, drops back to the whole-pool walk.
             let chunk = format!(
-                "{UI_DUMP_DEFS_LUA}\n    BN_DUMP_STACK = {{}}\n    BN_DUMP_CURSOR = EnumerateFrames()\n    BN_DUMP_MODE = \"{mode}\"\n    BN_DUMP_DIRTY = {table}\n    BN_DUMP_INDEX = 0\n    return 1"
+                "{UI_DUMP_DEFS_LUA}\n    BN_DUMP_STACK = {{}}\n    BN_DUMP_SEEDED = nil\n    local resume = BN_DUMP_ROOTS and BN_DUMP_LASTFRAME\n    if resume then\n        for i = 1, table.getn(BN_DUMP_ROOTS) do\n            if not pcall(function() return BN_DUMP_ROOTS[i]:IsVisible() end) then resume = false break end\n        end\n    end\n    local cursor = nil\n    if resume then\n        local ok, nxt = pcall(EnumerateFrames, BN_DUMP_LASTFRAME)\n        if ok then cursor = nxt else resume = false end\n    end\n    if resume then\n        BN_DUMP_CURSOR = cursor\n    else\n        BN_DUMP_ROOTS = {{}}\n        BN_DUMP_CURSOR = EnumerateFrames()\n    end\n    BN_DUMP_MODE = \"{mode}\"\n    BN_DUMP_DIRTY = {table}\n    BN_DUMP_INDEX = 0\n    return 1"
             );
 
             match s.eval::<f64>(&chunk) {

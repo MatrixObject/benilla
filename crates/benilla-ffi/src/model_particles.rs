@@ -70,6 +70,36 @@ pub struct BnParticleQuad {
     pub tz: f32,
 }
 
+/// One v2 particle quad: the 72-byte legacy record plus `half_y` (76 bytes, matching the host's
+/// `BnParticleQuad`). The legacy `bn_model_particles` export keeps writing the 72-byte
+/// [`BnParticleQuad`] so an older host's buffer is never overrun.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BnParticleQuadV2 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// Half-extent along the quad's local X axis (model units).
+    pub size: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub spin: f32,
+    pub group: u32,
+    pub flat: u32,
+    pub tx: f32,
+    pub ty: f32,
+    pub tz: f32,
+    /// Half-extent along the quad's local Y axis (model units). 1.12 samples a single size per
+    /// axis, so this equals `size`; a zero value tells the host to fall back to `size`.
+    pub half_y: f32,
+}
+
 struct ParticleModel {
     defs: Vec<ParticleEmitterDef>,
     /// Per emitter: index into `groups`; None = no texture, not drawn.
@@ -79,6 +109,10 @@ struct ParticleModel {
     /// Skeleton: emitters ride a bone joint (the client parents each emitter
     /// to `rig.anchor(bone)`), so their local cloud is posed by that joint.
     bones: Vec<crate::BnBone>,
+    /// The parsed M2 (for the billboard-bone palette replacement, so an emitter under a
+    /// camera-facing disc turns with it) and the bones the card split keeps skinned.
+    cached: Option<Arc<crate::M2Cached>>,
+    non_separable: Vec<u16>,
 }
 
 static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Option<Arc<ParticleModel>>>>> =
@@ -148,11 +182,18 @@ fn load(w: &BnWorld, path: &str) -> Option<Arc<ParticleModel>> {
             group_of.push(Some(g));
         }
         let bones = crate::parse_m2_bones(&bytes).unwrap_or_default();
+        let cached = crate::m2_cached(&w.archives, path);
+        let non_separable = cached
+            .as_ref()
+            .map(|c| benilla_formats::non_separable_billboard_bones(&c.bytes))
+            .unwrap_or_default();
         built = Some(Arc::new(ParticleModel {
             defs,
             group_of,
             groups,
             bones,
+            cached,
+            non_separable,
         }));
         break;
     }
@@ -705,4 +746,477 @@ pub extern "C" fn bn_model_particles(
         }
     }
     total
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stateful emitter simulation (`bn_model_particles_v2`): the 1.12 client's own pool law (the
+// same simulation `benilla-world::particles` runs: integrate, emission gate, bursts, over-life
+// draw sampling), one pool per emitter per placed model instance. The host passes an absolute
+// clock; a repeat call at the same clock answers from the cached quads instead of stepping again.
+// ---------------------------------------------------------------------------------------------
+
+use glam::Vec3;
+use std::sync::atomic::AtomicU64;
+
+/// A backstop cap on one emitter's live particles; a campfire's steady state is about 30 + 24.
+const MAX_PARTICLES: usize = 1024;
+
+/// A 3x4 row-major affine in the FFI's model-space UE axes (same layout as `BnMat4`'s top rows).
+#[derive(Clone, Copy)]
+struct Affine34 {
+    r: [[f32; 4]; 3],
+}
+
+impl Affine34 {
+    fn identity() -> Self {
+        Self {
+            r: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        }
+    }
+
+    fn from_mat(j: &crate::BnMat4) -> Self {
+        Self {
+            r: [
+                [j[0], j[1], j[2], j[3]],
+                [j[4], j[5], j[6], j[7]],
+                [j[8], j[9], j[10], j[11]],
+            ],
+        }
+    }
+
+    fn point(&self, p: [f32; 3]) -> [f32; 3] {
+        [
+            self.r[0][0] * p[0] + self.r[0][1] * p[1] + self.r[0][2] * p[2] + self.r[0][3],
+            self.r[1][0] * p[0] + self.r[1][1] * p[1] + self.r[1][2] * p[2] + self.r[1][3],
+            self.r[2][0] * p[0] + self.r[2][1] * p[1] + self.r[2][2] * p[2] + self.r[2][3],
+        ]
+    }
+
+    fn vec(&self, v: [f32; 3]) -> [f32; 3] {
+        [
+            self.r[0][0] * v[0] + self.r[0][1] * v[1] + self.r[0][2] * v[2],
+            self.r[1][0] * v[0] + self.r[1][1] * v[1] + self.r[1][2] * v[2],
+            self.r[2][0] * v[0] + self.r[2][1] * v[1] + self.r[2][2] * v[2],
+        ]
+    }
+}
+
+/// One live particle, in the frame file flag `0x10` picks (clear = world mode baked in the
+/// emitter joint at birth; set = model mode in WoW model axes, the draw re-applies the joint).
+struct Particle {
+    pos: Vec3,
+    vel: Vec3,
+    age: f32,
+    life: f32,
+    phase: u32,
+    fresh: bool,
+}
+
+struct EmitterState {
+    particles: Vec<Particle>,
+    accumulator: f32,
+    gate_prev: bool,
+    rng: u32,
+}
+
+struct InstanceState {
+    path: String,
+    last_time_ms: f32,
+    last_used: u64,
+    emitters: Vec<EmitterState>,
+    last_quads: Vec<BnParticleQuadV2>,
+}
+
+static INSTANCES: std::sync::OnceLock<Mutex<HashMap<(usize, u64), InstanceState>>> =
+    std::sync::OnceLock::new();
+static INSTANCE_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+fn instances() -> &'static Mutex<HashMap<(usize, u64), InstanceState>> {
+    INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The full posed palette for one pose clock, with billboard bones turned to the camera exactly
+/// as the skinned palette is. Every emitter under a turned bone then inherits the camera-facing
+/// frame, which is what keeps an orbiting cloud on the billboard disc (the login screen's
+/// `ENERGY1` ring) instead of in the authored vertical plane.
+fn pose_palette(
+    m: &ParticleModel,
+    pose_ms: u32,
+    anim_idx: u32,
+    overlay_anim: u32,
+    overlay_ms: u32,
+    overlay_weight: f32,
+    twist_spine: f32,
+    twist_head: f32,
+    posed: bool,
+    camera: &[f32],
+) -> Vec<crate::BnMat4> {
+    let mut mats = if !posed {
+        (0..m.bones.len())
+            .map(|i| crate::bone_matrix_at(&m.bones, anim_idx as usize, pose_ms, pose_ms, &[], i))
+            .collect()
+    } else {
+        let mut mats = crate::masked_bone_matrices(
+            &m.bones,
+            &[],
+            (anim_idx as usize, pose_ms, pose_ms),
+            (overlay_anim as usize, overlay_ms, overlay_ms),
+            overlay_weight,
+            &crate::upper_subtree(&m.bones, 4),
+        );
+        crate::twist_pose(&m.bones, &mut mats, twist_spine, twist_head);
+        mats
+    };
+    if camera.len() >= 9 {
+        if let Some(cached) = m.cached.as_ref() {
+            crate::apply_billboards(
+                cached.format.model(),
+                &m.non_separable,
+                &mut mats,
+                camera,
+            );
+        }
+    }
+    mats
+}
+
+fn copy_quads_v2(quads: &[BnParticleQuadV2], out: *mut BnParticleQuadV2, cap: u32) -> u32 {
+    let total = quads.len() as u32;
+    if out.is_null() || cap == 0 {
+        return total;
+    }
+    let n = total.min(cap) as usize;
+    unsafe {
+        std::ptr::copy_nonoverlapping(quads.as_ptr(), out, n);
+    }
+    total
+}
+
+/// Stateful M2 particle simulation, the 1.12 client's pool law: every emitter keeps its own live
+/// pool across calls instead of being resampled as a steady ring.
+///
+/// `instance` is a host-stable key for one placed model (an actor or one doodad placement): the
+/// pool persists across calls, so emitters accumulate, integrate and age as they do in the
+/// client. `time_ms` is this instance's absolute clock; a repeat call with the same clock returns
+/// the cached quads (and the total count when `out` is null / `cap` is 0 or too small). `dt` is
+/// derived from consecutive clocks and clamped to 0.1 s like the renderer's frame step.
+///
+/// `camera` is forward/right/up in the model's own UE axes (the billboard palette replacement);
+/// `cam_dist` (yards) scales emission by the reference's emission LOD
+/// `clamp(1 − (dist − 50)·0.02, 0.25, 1)`; `alpha` scales particle alpha (the model's render
+/// alpha); `flags` bit 0 suppresses tail quads.
+#[no_mangle]
+pub extern "C" fn bn_model_particles_v2(
+    world: *const BnWorld,
+    model_path: *const c_char,
+    instance: u64,
+    time_ms: f32,
+    anim_idx: u32,
+    anim_time_ms: f32,
+    overlay_anim: u32,
+    overlay_ms: u32,
+    overlay_weight: f32,
+    twist_spine: f32,
+    twist_head: f32,
+    camera: *const f32,
+    cam_dist: f32,
+    alpha: f32,
+    flags: u32,
+    out: *mut BnParticleQuadV2,
+    cap: u32,
+) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_M2);
+    if world.is_null() || model_path.is_null() || !time_ms.is_finite() {
+        return 0;
+    }
+    let Some(p) = cstr_to_str(model_path) else {
+        return 0;
+    };
+    let w = unsafe { &*world };
+    let Some(m) = load(w, p) else { return 0 };
+    let camera: &[f32] = if camera.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(camera, 9) }
+    };
+    let key = (world as usize, instance);
+    let stamp = INSTANCE_CLOCK.fetch_add(1, Ordering::Relaxed);
+    let Ok(mut map) = instances().lock() else {
+        return 0;
+    };
+    // Drop stale pools now and then so an actor churn cannot grow the map without bound.
+    if map.len() > 4096 {
+        let mut ages: Vec<((usize, u64), u64)> = map.iter().map(|(k, v)| (*k, v.last_used)).collect();
+        ages.sort_by_key(|&(_, used)| used);
+        for (k, _) in ages.into_iter().take(map.len() - 2048) {
+            map.remove(&k);
+        }
+    }
+    let entry = map.entry(key).or_insert_with(|| InstanceState {
+        path: String::new(),
+        last_time_ms: f32::NAN,
+        last_used: stamp,
+        emitters: Vec::new(),
+        last_quads: Vec::new(),
+    });
+    let mut reset = entry.path != p;
+    if !reset && entry.last_time_ms.is_finite() && time_ms + 0.5 < entry.last_time_ms {
+        reset = true;
+    }
+    if reset {
+        entry.path = p.to_string();
+        entry.last_time_ms = f32::NAN;
+        entry.emitters = (0..m.defs.len())
+            .map(|ei| EmitterState {
+                particles: Vec::new(),
+                accumulator: 0.0,
+                gate_prev: false,
+                rng: mix_seed(instance as u32, (instance >> 32) as u32, ei as u32) | 1,
+            })
+            .collect();
+        entry.last_quads.clear();
+    }
+    let first = !entry.last_time_ms.is_finite();
+    // The same clock again: the host's count fallback, answer from the cache.
+    if !first && (time_ms - entry.last_time_ms).abs() <= 1e-3 {
+        entry.last_used = stamp;
+        return copy_quads_v2(&entry.last_quads, out, cap);
+    }
+    let dt = if first {
+        0.0
+    } else {
+        ((time_ms - entry.last_time_ms) * 0.001).clamp(0.0, 0.1)
+    };
+    entry.last_time_ms = time_ms;
+    entry.last_used = stamp;
+
+    let time_s = (time_ms * 0.001).max(0.0);
+    let live = anim_time_ms > 0.0;
+    let posed = overlay_weight > 0.0 || twist_spine != 0.0 || twist_head != 0.0;
+    let pose_ms = if live {
+        anim_time_ms.max(0.0) as u32
+    } else {
+        time_ms.max(0.0) as u32
+    };
+    let pose = pose_palette(
+        &m,
+        pose_ms,
+        anim_idx,
+        overlay_anim,
+        overlay_ms,
+        overlay_weight,
+        twist_spine,
+        twist_head,
+        posed,
+        camera,
+    );
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let dist_lod = if cam_dist.is_finite() && cam_dist > 0.0 {
+        (1.0 - (cam_dist - 50.0) * 0.02).clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    let suppress_tails = flags & 1 != 0;
+    let (clock_seq, elapsed, shared_now) = if live {
+        (
+            Some(anim_idx as usize),
+            (anim_time_ms * 0.001).max(0.0),
+            f64::from(time_s),
+        )
+    } else {
+        (Some(0usize), time_s, f64::from(time_s))
+    };
+
+    let mut quads: Vec<BnParticleQuadV2> = Vec::new();
+    for (ei, def) in m.defs.iter().enumerate() {
+        let es = &mut entry.emitters[ei];
+        let joint = if def.bone == u16::MAX {
+            Affine34::identity()
+        } else {
+            pose.get(def.bone as usize)
+                .map_or(Affine34::identity(), Affine34::from_mat)
+        };
+        let model_space = def.model_space();
+        let now = def.params.sample(clock_seq, elapsed, shared_now);
+        let raw_rate = def.timing.rate(clock_seq, elapsed, shared_now);
+        let emitting = def.timing.emitting(clock_seq, elapsed, shared_now);
+        let kill_origin = if def.kill_outbound() {
+            Some(if model_space {
+                Vec3::from(def.position)
+            } else {
+                let ue = [def.position[0], -def.position[1], def.position[2]];
+                Vec3::from(joint.point(ue))
+            })
+        } else {
+            None
+        };
+        // 1. One integrator step (the 1.12 reference's `0x7b2680` law): age and kill, integrate
+        //    along velocity, gravity on Z (both storage frames are Z-up), drag, kill-outbound.
+        let g = now.gravity;
+        es.particles.retain_mut(|pt| {
+            pt.age += dt;
+            if pt.age >= pt.life {
+                return false;
+            }
+            pt.fresh = false;
+            let step_vel = pt.vel;
+            pt.pos += pt.vel * dt;
+            pt.pos.z -= 0.5 * g * dt * dt;
+            pt.vel.z -= g * dt;
+            if def.drag != 0.0 {
+                let f = (dt * def.drag).min(1.0);
+                pt.vel -= f * pt.vel;
+            }
+            if let Some(origin) = kill_origin {
+                if step_vel.dot(pt.pos - origin) > 0.0 {
+                    return false;
+                }
+            }
+            true
+        });
+        // 2. Emission gate: a continuous emitter pours `rate · dist_lod · dt`; a burst loads
+        //    `ftol(rate · dist_lod)` once on the gate's rising edge and re-arms when it falls.
+        if !emitting {
+            es.accumulator = 0.0;
+        }
+        let rate = if emitting { raw_rate.max(0.0) } else { 0.0 };
+        let gate = rate > 0.0;
+        if def.burst() {
+            if gate && !es.gate_prev {
+                es.accumulator = (rate * dist_lod).trunc();
+            }
+        } else if gate {
+            es.accumulator += rate * dist_lod * dt;
+        }
+        es.gate_prev = gate;
+        while es.accumulator >= 1.0 && es.particles.len() < MAX_PARTICLES {
+            es.accumulator -= 1.0;
+            let (base, dir) = emit_local(def, &now, &mut es.rng);
+            let speed = now.emission_speed * (1.0 + now.speed_variation * rand_s11(&mut es.rng));
+            // Model mode stores WoW model space and the draw re-applies the joint; world mode
+            // bakes the joint at birth into the output space (UE model axes, Z up) and
+            // integrates from there, so a moving bone leaves a trail behind it.
+            let (pos, vel) = if model_space {
+                (Vec3::from(base), Vec3::from(dir) * speed)
+            } else {
+                let b = joint.point([base[0], -base[1], base[2]]);
+                let d = joint.vec([dir[0] * speed, -dir[1] * speed, dir[2] * speed]);
+                (Vec3::from(b), Vec3::from(d))
+            };
+            let phase = next_u32(&mut es.rng);
+            let age = if def.burst() {
+                0.0
+            } else {
+                rand01(&mut es.rng) * dt.min(0.1)
+            };
+            es.particles.push(Particle {
+                pos,
+                vel,
+                age,
+                life: now.lifespan.max(0.001),
+                phase,
+                fresh: true,
+            });
+        }
+        let Some(group) = m.group_of[ei] else {
+            continue;
+        };
+        // 3. Draw sampling (the 1.12 quad writer): twinkle gate, over-life colour/size/cells,
+        //    spin sign, head and tail cells, and the tail reach `-velocity · tail_time`.
+        for pt in &es.particles {
+            let noise = twinkle_noise(def.twinkle_speed, pt.age, pt.phase);
+            if def.twinkle_percent < 1.0 && noise > def.twinkle_percent {
+                continue;
+            }
+            let u_age = (pt.age / pt.life).clamp(0.0, 1.0);
+            let ol = def.over_life.sample(u_age);
+            let half = ol.size * def.twinkle(noise);
+            if half <= 0.0 {
+                continue;
+            }
+            let center = if model_space {
+                joint.point([pt.pos.x, -pt.pos.y, pt.pos.z])
+            } else {
+                pt.pos.to_array()
+            };
+            let vel = if model_space {
+                joint.vec([pt.vel.x, -pt.vel.y, pt.vel.z])
+            } else {
+                pt.vel.to_array()
+            };
+            let angle = def.spin * pt.age;
+            let spin = if angle < 0.0 && pt.phase & 0x20 != 0 {
+                -angle
+            } else {
+                angle
+            };
+            let draws_head = def.head_tail != 1;
+            let draws_tail = def.head_tail != 0;
+            let tail_time = if !draws_tail || def.tail_time <= 0.0 {
+                0.0
+            } else if def.tail_clamps_to_age() {
+                def.tail_time.min(pt.age)
+            } else {
+                def.tail_time
+            };
+            let head_quad = BnParticleQuadV2 {
+                x: center[0],
+                y: center[1],
+                z: center[2],
+                size: half,
+                r: ol.color[0],
+                g: ol.color[1],
+                b: ol.color[2],
+                a: ol.color[3] * alpha,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                spin: if def.spin != 0.0 { spin } else { 0.0 },
+                group,
+                flat: u32::from(def.xy_quad()),
+                tx: 0.0,
+                ty: 0.0,
+                tz: 0.0,
+                half_y: half,
+            };
+            if draws_head {
+                let (u0, v0c, u1, v1c) = cell_uv(def, ol.head_cell);
+                quads.push(BnParticleQuadV2 {
+                    u0,
+                    v0: v0c,
+                    u1,
+                    v1: v1c,
+                    ..head_quad
+                });
+            }
+            if draws_tail && !suppress_tails {
+                let (u0, v0c, u1, v1c) = cell_uv(def, ol.tail_cell);
+                quads.push(BnParticleQuadV2 {
+                    u0,
+                    v0: v0c,
+                    u1,
+                    v1: v1c,
+                    // The streak runs behind the particle along its motion, unrotated.
+                    spin: 0.0,
+                    // The streak is half_x wide; its degenerate billboard fallback is square.
+                    half_y: half,
+                    tx: -vel[0] * tail_time,
+                    ty: -vel[1] * tail_time,
+                    tz: -vel[2] * tail_time,
+                    ..head_quad
+                });
+            }
+        }
+    }
+    entry.last_quads = quads;
+    copy_quads_v2(&entry.last_quads, out, cap)
 }
