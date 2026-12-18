@@ -520,6 +520,9 @@ fn strafe_body_offset(forward: f32, strafe: f32) -> f32 {
 struct Tri {
     v: [[f32; 3]; 3],
     n: [f32; 3],
+    /// The triangle's XY extent: a point probe rejects with four compares before
+    /// the divide, which is the difference between a cell scan and a cell skip.
+    box_xy: [f32; 4],
 }
 
 impl Tri {
@@ -537,11 +540,23 @@ impl Tri {
         } else {
             [0.0, 0.0, 0.0]
         };
-        Self { v: [a, b, c], n }
+        Self {
+            v: [a, b, c],
+            n,
+            box_xy: [
+                a[0].min(b[0]).min(c[0]),
+                a[1].min(b[1]).min(c[1]),
+                a[0].max(b[0]).max(c[0]),
+                a[1].max(b[1]).max(c[1]),
+            ],
+        }
     }
 
     /// Height of the triangle under (x, y); `None` outside it or above `ceil`.
     fn height_at(&self, x: f32, y: f32, ceil: f32) -> Option<f32> {
+        if x < self.box_xy[0] || x > self.box_xy[2] || y < self.box_xy[1] || y > self.box_xy[3] {
+            return None;
+        }
         let (ax, ay) = (self.v[0][0], self.v[0][1]);
         let (bx, by) = (self.v[1][0], self.v[1][1]);
         let (cx, cy) = (self.v[2][0], self.v[2][1]);
@@ -567,6 +582,20 @@ const WMO_GRID: i32 = 34;
 const WMO_MARGIN: i32 = 1;
 /// One map cell is half a chunk (16.67 yd); the map corner is -17066.67.
 const WMO_CELL: f32 = 33.333_336 / 2.0;
+/// The terrain fan grid: an ADT chunk is 8x8 quads of `CHUNK_SIZE/8` on the same
+/// corner lattice its vertices are snapped to, so a cell is named by a point's own
+/// index and never by the chunk's header.
+const TERRAIN_CELL: f32 = benilla_formats::CHUNK_SIZE / 8.0;
+const TERRAIN_CELL_AXIS: i32 = 8;
+const TERRAIN_CELLS: usize = 64;
+/// A triangle whose box straddles a cell border goes to this slot and every probe
+/// tests it: the grid is an index, never a filter.
+const TERRAIN_TAIL: usize = TERRAIN_CELLS;
+/// An exactly cell-sized box (every terrain fan) keys to its own cell despite the
+/// float noise at the map corner, where one ulp of a world coordinate is ~0.001 yd.
+const TERRAIN_CELL_INSET: f32 = 0.02;
+/// `[UNINDEXED; _]` means the bucket was never indexed and a probe scans it whole.
+const TERRAIN_UNINDEXED: u16 = u16::MAX;
 /// How far outside the grid the origin of a WMO-internal prop may sit and still
 /// be folded into this tile: one building WMO spans several tiles, and a prop
 /// reaches this grid only if its origin is within a few cells of the border.
@@ -665,8 +694,13 @@ fn wmo_camera_take(path: &str) -> Option<benilla_formats::CollisionMesh> {
 /// One ADT tile's collision: terrain triangles bucketed by the chunk they
 /// came from (16x16 buckets = the chunks), plus the WMO floors once built.
 pub(crate) struct TileCol {
-    buckets: Vec<Vec<Tri>>,
     /// Terrain triangles by chunk bucket - `buckets.len == 256`.
+    buckets: Vec<Vec<Tri>>,
+    /// Per chunk, where each [`TERRAIN_CELLS`] run starts inside its `buckets`
+    /// entry: `[c]..[c+1]` are the triangles whose box lies in cell `c` and
+    /// `[TERRAIN_TAIL]..len` the ones no cell holds. A point probe reads its own
+    /// cell plus the tail instead of the chunk's whole list.
+    terrain_cells: Vec<[u16; TERRAIN_CELLS + 1]>,
     /// WMO triangles bucketed on a [`WMO_GRID`] grid of the tile; a triangle
     /// lands in every cell its XY bounds overlap, so the huge city floors
     /// answer from any point instead of a full-scan every frame.
@@ -1014,6 +1048,9 @@ impl TileCol {
     fn new() -> Self {
         Self {
             buckets: (0..256).map(|_| Vec::new()).collect(),
+            terrain_cells: (0..256)
+                .map(|_| [TERRAIN_UNINDEXED; TERRAIN_CELLS + 1])
+                .collect(),
             wmo_cells: (0..(WMO_GRID * WMO_GRID) as usize)
                 .map(|_| Vec::new())
                 .collect(),
@@ -1042,6 +1079,54 @@ impl TileCol {
             modd: Vec::new(),
             modd_next: 0,
             modd_done: false,
+        }
+    }
+
+    /// Cell of a world point on the terrain fan grid, as an absolute index whose
+    /// low three bits name the cell inside its chunk. The same function keys a
+    /// triangle's box at index time, so which run a probe reads follows from
+    /// geometry alone: a triangle containing the point always has its box in the
+    /// point's cell.
+    fn terrain_cell(x: f32, y: f32) -> usize {
+        let ax = ((17066.666 - x) / TERRAIN_CELL).floor() as i32;
+        let ay = ((17066.666 - y) / TERRAIN_CELL).floor() as i32;
+        (ax.rem_euclid(TERRAIN_CELL_AXIS) * TERRAIN_CELL_AXIS
+            + ay.rem_euclid(TERRAIN_CELL_AXIS)) as usize
+    }
+
+    /// The cell a triangle's own XY box lies in, or [`TERRAIN_TAIL`] when it
+    /// crosses a border - which is every fence quad and nothing the ADT fans emit.
+    fn terrain_cell_of(t: &Tri) -> usize {
+        let minx = t.v[0][0].min(t.v[1][0]).min(t.v[2][0]) + TERRAIN_CELL_INSET;
+        let maxx = t.v[0][0].max(t.v[1][0]).max(t.v[2][0]) - TERRAIN_CELL_INSET;
+        let miny = t.v[0][1].min(t.v[1][1]).min(t.v[2][1]) + TERRAIN_CELL_INSET;
+        let maxy = t.v[0][1].max(t.v[1][1]).max(t.v[2][1]) - TERRAIN_CELL_INSET;
+        if Self::terrain_cell(maxx, maxy) != Self::terrain_cell(minx, miny) {
+            return TERRAIN_TAIL;
+        }
+        Self::terrain_cell(maxx, maxy)
+    }
+
+    /// Sort each chunk's terrain triangles by [`Self::terrain_cell_of`] and record
+    /// where the runs start, so a point probe reads the handful of fans of its own
+    /// cell instead of the chunk's whole list. The emission order is already
+    /// cell-major, so this is a pass over the bucket, not a real sort.
+    fn index_terrain_cells(&mut self) {
+        for b in 0..self.buckets.len() {
+            let (bucket, cells) = (&mut self.buckets[b], &mut self.terrain_cells[b]);
+            if bucket.is_empty() || bucket.len() > u16::MAX as usize {
+                continue;
+            }
+            bucket.sort_by_key(|t| Self::terrain_cell_of(t));
+            let mut i = 0usize;
+            for (c, start) in cells.iter_mut().enumerate() {
+                *start = i as u16;
+                if c < TERRAIN_CELLS {
+                    while i < bucket.len() && Self::terrain_cell_of(&bucket[i]) == c {
+                        i += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -3116,7 +3201,19 @@ impl Player {
                     continue;
                 };
                 let b = ((gy % 16) * 16 + (gx % 16)) as usize;
-                for t in &tile.buckets[b] {
+                let bucket = &tile.buckets[b];
+                let cells = tile.terrain_cells[b];
+                if cells[0] == TERRAIN_UNINDEXED {
+                    for t in bucket {
+                        f(t);
+                    }
+                    continue;
+                }
+                let c = TileCol::terrain_cell(x, y);
+                for t in &bucket[cells[c] as usize..cells[c + 1] as usize] {
+                    f(t);
+                }
+                for t in &bucket[cells[TERRAIN_TAIL] as usize..] {
                     f(t);
                 }
             }
@@ -5836,6 +5933,7 @@ pub(crate) fn tile_col_from_mesh(mesh: &benilla_formats::TileMesh) -> TileCol {
             col.buckets[((cy % 16) * 16 + (cx % 16)) as usize].push(t);
         }
     }
+    col.index_terrain_cells();
     col
 }
 

@@ -125,6 +125,14 @@ pub(crate) struct Catalogs {
     bank_prices: Option<benilla_formats::BankBagSlotPrices>,
     /// `NPCSounds.dbc` + `CreatureDisplayInfo.dbc`: the greeting kits a select plays (`0x60c270`).
     pub(crate) greetings: Option<benilla_formats::NpcGreetingCatalog>,
+    /// `Stationery.dbc`: the mail rows' textures and the send tab's picker (`0x4ad970`).
+    pub(crate) stationery: Option<benilla_formats::StationeryCatalog>,
+    /// `Package.dbc`: the send tab's package picker (`GetPackageInfo 0x4ae4ab`).
+    pub(crate) packages: Option<Vec<benilla_formats::PackageRow>>,
+    /// `MailTemplate.dbc`: a system mail's body when it carries no item text (`0x4af217`).
+    pub(crate) mail_templates: Option<benilla_formats::MailTemplateCatalog>,
+    /// `AuctionHouse.dbc`: the sender name of an auction notice (`0x4aedb6`'s type-2 leg).
+    pub(crate) auction_houses: Option<benilla_formats::AuctionHouseCatalog>,
     race_teams: HashMap<u8, i8>,
 }
 
@@ -158,6 +166,10 @@ impl Catalogs {
                 durability: None,
                 bank_prices: None,
                 greetings: None,
+                stationery: None,
+                packages: None,
+                mail_templates: None,
+                auction_houses: None,
                 race_teams: HashMap::new(),
             };
         };
@@ -198,6 +210,10 @@ impl Catalogs {
             durability: load_durability_tables(chain).ok(),
             bank_prices: benilla_formats::load_bank_bag_slot_prices(chain).ok(),
             greetings: benilla_formats::load_npc_greeting_catalog(chain).ok(),
+            stationery: benilla_formats::load_stationery_catalog(chain).ok(),
+            packages: benilla_formats::load_packages(chain).ok(),
+            mail_templates: benilla_formats::load_mail_templates(chain).ok(),
+            auction_houses: benilla_formats::load_auction_houses(chain).ok(),
             race_teams: load_race_pvp_teams(chain).unwrap_or_default(),
         }
     }
@@ -1765,7 +1781,7 @@ fn sync_item_text(script: &mut UiScript) -> bool {
 /// One label off the player's own language pack: the `GlobalStrings` global FrameXML reads its
 /// text through (`TEXT(BACKPACK_TOOLTIP)` for the bag window), `None` when the chain's Lua has no
 /// such row. A middle-layer label is English in a Chinese install unless it comes from here.
-fn localized_label(script: &UiScript, key: &str) -> Option<String> {
+pub(crate) fn localized_label(script: &UiScript, key: &str) -> Option<String> {
     script
         .lua()
         .globals()
@@ -1839,20 +1855,26 @@ fn emote_target(
 /// The stock error line for a key: `DisplayError` (`0x4945b0`) resolves the id through
 /// `GlobalStrings`, which is the player's own localized table, so read the VM's global
 /// and fall back to the key only when the chain lacks the row.
-fn fire_error(script: &mut UiScript, key: &str) {
+pub(crate) fn fire_error(script: &mut UiScript, key: &str) {
     let text = localized_label(script, key).unwrap_or_else(|| key.to_string());
     fire(script, "UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
 }
 
-/// The same error frame for a `_S` row: the `GlobalStrings` template with its single `%s` filled
-/// from `name`. The petition family's lines name a player.
+/// The same line for a `_S` row: the `GlobalStrings` template with its single `%s` filled from
+/// `name`. The petition family's lines name a player. The surface is the message catalog's own —
+/// `ERR_PETITION_SIGNED` and the `_S` rows are chat, the refusals the red line.
 pub(crate) fn fire_line(script: &mut UiScript, key: &str, name: Option<&str>) {
     let text = localized_label(script, key).unwrap_or_else(|| key.to_string());
     let text = match name {
         Some(name) => text.replace("%s", name),
         None => text,
     };
-    fire(script, "UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
+    let event = match by_key(key).map_or(MsgKind::Error, |r| r.kind) {
+        MsgKind::Chat => "CHAT_MSG_SYSTEM",
+        MsgKind::Info => "UI_INFO_MESSAGE",
+        MsgKind::Error => "UI_ERROR_MESSAGE",
+    };
+    fire(script, event, vec![ScriptValue::Str(text)]);
 }
 
 /// Diff one token's snapshot and fire the field events its change implies, once each.
@@ -4149,6 +4171,11 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     if crate::battlefield_vm::feed(script, maps, net::ui_player().map(|player| player.pos)) {
         ui_changed = true;
     }
+    // The mailbox: its rows resolve against the catalogs and the caches here, on the tick that has
+    // the VM, and the arrival countdown steps with the frame's `dt`.
+    if CATS.with(|c| crate::mail::feed(script, c.borrow().as_ref(), dt)) {
+        ui_changed = true;
+    }
     // The registrar, the charter window and the tabard designer, on the same tick. The close
     // latches drain first: both passes take the session lock, which is not reentrant.
     if crate::guild::feed_close(script) | crate::guild::feed(script) {
@@ -4677,6 +4704,8 @@ pub(crate) fn intents(script: &mut UiScript) {
     container_moves(script);
 
     giver_intents(script);
+    // The mail verbs the stock `MailFrame` just queued, drained as the mail `CMSG`s.
+    crate::mail::intents(script);
     // The charter and tabard verbs the stock `PetitionFrame`/`TabardFrame` just queued.
     crate::guild::intents(script);
     let maps = unsafe { world_ptr().as_ref() }.and_then(|world| world.maps.as_ref());
@@ -5481,7 +5510,7 @@ fn wire_pos(bag: u8, slot: u8) -> (u8, u8) {
 /// The Lua container id a cursor verb queued is the client's own addressing; the wire wants
 /// `Player::GetItemByPos`'s. Ported with the reference's ranges
 /// (`benilla-app/src/ui_items/mod.rs:90`), bank and keyring sentinels included.
-fn lua_wire_pos(bag: i64, slot1: u32) -> Option<(u8, u8)> {
+pub(crate) fn lua_wire_pos(bag: i64, slot1: u32) -> Option<(u8, u8)> {
     const PACK_SLOTS: u8 = 16;
     const BANK_SLOTS: u8 = 24;
     const KEYRING_SLOTS: u8 = 16;
@@ -5513,7 +5542,7 @@ fn lua_wire_pos(bag: i64, slot1: u32) -> Option<(u8, u8)> {
 
 /// The inventory row at a wire position: the rows carry their own addressing, 255 (`BAG_EQUIPPED`)
 /// for worn equipment and 0 for the backpack, whose wire seats are `SLOT_PACK_FIRST`..
-fn inv_row_at(wire: (u8, u8)) -> Option<net::BnNetInvItem> {
+pub(crate) fn inv_row_at(wire: (u8, u8)) -> Option<net::BnNetInvItem> {
     net::ui_container_inventory().into_iter().find(|r| {
         if wire.0 == BAG_PLAYER_INVENTORY {
             if r.bag == BAG_PLAYER_INVENTORY || r.bag == net::BAG_EQUIPPED {

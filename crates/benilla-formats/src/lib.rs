@@ -122,6 +122,8 @@ mod stationery;
 pub use stationery::{
     load_stationery_catalog, StationeryCatalog, StationeryRow, STATIONERY_DEFAULT,
 };
+mod mail_template;
+pub use mail_template::{load_mail_templates, MailTemplate, MailTemplateCatalog};
 mod lock;
 pub use lock::{
     load_lock_catalog, LockCatalog, LockSlot, GO_STATE_ACTIVE, GO_STATE_ACTIVE_ALTERNATIVE,

@@ -12,6 +12,9 @@ use crate::script::binding_abi::Idx;
 /// `CheckInbox`'s throttle window, 60 000 ms (`0x4aeb06`).
 const CHECK_INBOX_WINDOW_SECS: f64 = 60.0;
 
+/// The postage every letter costs, the `0x4ae756` `mov esi,0x1e`.
+const MAIL_POSTAGE: u64 = 30;
+
 /// One inbox row, resolved by the app from a wire `MailListEntry`; its 1-based index is its
 /// position in [`MailState::inbox`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -63,8 +66,8 @@ pub struct MailInboxRow {
     pub item_name: Option<String>,
     pub item_texture: Option<String>,
     pub item_quality: Option<u32>,
-    /// `InboxItemCanDelete`: `!can_reply`, as a player's unreturned mail is returned instead
-    /// (`MailFrame.lua:417`, `:450`).
+    /// `InboxItemCanDelete` (`0x4afd57`-`0x4afd77`): the returned or COD-payment flag, a message type
+    /// other than 0, or nothing left to take (`MailFrame.lua:417`, `:450`).
     pub can_delete: bool,
 }
 
@@ -833,12 +836,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetSendMailPrice(): 30 copper, vmangos's fee (`MailHandler.cpp:247`). The reference's is 30
-    // (`0x4ae756`) plus an uncarried stationery's price, the package's and the enclosed money
-    // (`0x4ae7a0`-`0x4ae7d2`); those are not added here.
+    // GetSendMailPrice() (`0x4ae730`): the enclosed money plus the postage — the base 30 (`0x4ae756`
+    // `mov esi,0x1e`), an uncarried stationery's buy price (the record's `+0x24`, `0x4ae7a0`; a
+    // carried one is skipped at `0x4ae77a`) and the selected package's cost (`[row+8]`, `0x4ae7c6`).
     g.set(
         "GetSendMailPrice",
-        lua.create_function(|_, ()| Ok(Value::Integer(30)))?,
+        lua.create_function(|lua, ()| {
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let stationery = model
+                .mail_stationeries
+                .iter()
+                .find(|r| r.id == model.mail_stationery)
+                .and_then(|r| r.cost)
+                .unwrap_or(0);
+            let package = model
+                .mail_packages
+                .iter()
+                .find(|r| r.id == model.mail_package)
+                .map_or(0, |r| u32::try_from(r.cost).unwrap_or(0));
+            let price = u64::from(model.mail_send_money) + MAIL_POSTAGE + u64::from(stationery)
+                + u64::from(package);
+            Ok(Value::Integer(i64::try_from(price).unwrap_or(i64::MAX)))
+        })?,
     )?;
 
     g.set(
@@ -1580,12 +1599,64 @@ mod tests {
         assert_eq!((req.money, req.cod), (1234, 0));
         assert_eq!(req.item, None);
         assert!(s.take_mail_send().is_none(), "drained");
-        assert_eq!(s.eval::<i64>("return GetSendMailPrice()").unwrap(), 30);
+        assert_eq!(
+            s.eval::<i64>("return GetSendMailPrice()").unwrap(),
+            1234 + 30,
+            "the price is the enclosed money plus the postage (`0x4ae730`): the send queues the \
+             request, and the compose reset comes with the result"
+        );
         assert!(
             s.run("SetSendMailMoney(nil)").is_err(),
             "a non-number raises"
         );
         assert!(s.run("SetSendMailCOD({})").is_err());
+    }
+
+    /// The postage law (`0x4ae730`): the enclosed money, the base 30 (`0x4ae756`), an uncarried
+    /// stationery's buy price (`0x4ae7a0`) and the package's cost (`0x4ae7c6`).
+    #[test]
+    fn send_mail_price_is_money_postage_stationery_and_package() {
+        let mut s = UiScript::new().unwrap();
+        s.set_mail(Some(crate::script::MailState {
+            open: true,
+            ..Default::default()
+        }));
+        s.set_mail_stationeries(vec![super::StationeryView {
+            id: 41,
+            name: "Simple Paper".into(),
+            icon: "Interface\\Icons\\INV_Letter_15".into(),
+            cost: Some(100),
+            texture: "STATIONERYTEST".into(),
+        }]);
+        s.set_mail_packages(vec![super::PackageView {
+            id: 2,
+            name: "Silver Lockbox".into(),
+            icon: "Interface\\Icons\\INV_Misc_Bag_08".into(),
+            cost: 500,
+        }]);
+        s.set_money(10_000);
+        s.run("SelectStationery(1)").unwrap();
+        s.run("SelectPackage(1)").unwrap();
+        s.run("SetSendMailMoney(1000)").unwrap();
+        assert_eq!(
+            s.eval::<i64>("return GetSendMailMoney()").unwrap(),
+            1_000,
+            "the purse is big enough for the store to stick"
+        );
+        assert_eq!(
+            s.eval::<i64>("return GetSendMailPrice()").unwrap(),
+            1000 + 30 + 100 + 500
+        );
+        // A carried paper has no price to add (`0x4ae77a`), and no selection adds nothing.
+        let mut carried = s.model_ref().mail_stationeries[0].clone();
+        carried.cost = None;
+        s.set_mail_stationeries(vec![carried]);
+        assert_eq!(
+            s.eval::<i64>("return GetSendMailPrice()").unwrap(),
+            1000 + 30 + 500
+        );
+        s.run("ClearSendMail()").unwrap();
+        assert_eq!(s.eval::<i64>("return GetSendMailPrice()").unwrap(), 30);
     }
 
     #[test]

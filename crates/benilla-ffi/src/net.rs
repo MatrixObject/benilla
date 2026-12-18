@@ -424,6 +424,10 @@ impl Default for BnNetUnit {
 /// `ItemTextFrame` paints.
 pub(crate) const GO_TYPE_TEXT: u32 = 9;
 
+/// `GAMEOBJECT_TYPE_MAILBOX`: the use handler (`0x5f6820`) opens the window locally and sends no
+/// `CMSG_GAMEOBJ_USE`; the list comes from `CheckInbox`'s `CMSG_GET_MAIL_LIST`.
+pub(crate) const GO_TYPE_MAILBOX: u32 = 19;
+
 /// A GameObject template's read-only facts: the lock slot plus the type and first page a
 /// readable plaque opens from (the reference reads `data[0]` for `GAMEOBJECT_TYPE_TEXT`).
 #[derive(Clone, Default)]
@@ -1954,6 +1958,59 @@ pub(crate) enum Cmd {
         vendor: u64,
         item_guid: u64,
     },
+    /// `CMSG_GET_MAIL_LIST`: refresh the inbox; answered by `SMSG_MAIL_LIST_RESULT`.
+    MailList {
+        mailbox: u64,
+    },
+    /// `CMSG_MAIL_TAKE_MONEY`: the coin of one mail (`0x4ad6b0`'s ask).
+    MailTakeMoney {
+        mailbox: u64,
+        mail_id: u32,
+    },
+    /// `CMSG_MAIL_TAKE_ITEM`: the enclosed item of one mail.
+    MailTakeItem {
+        mailbox: u64,
+        mail_id: u32,
+    },
+    /// `CMSG_MAIL_MARK_AS_READ`: no reply, so the read bit is set locally.
+    MailMarkRead {
+        mailbox: u64,
+        mail_id: u32,
+    },
+    /// `CMSG_MAIL_RETURN_TO_SENDER`.
+    MailReturn {
+        mailbox: u64,
+        mail_id: u32,
+    },
+    /// `CMSG_MAIL_DELETE`.
+    MailDelete {
+        mailbox: u64,
+        mail_id: u32,
+    },
+    /// `CMSG_MAIL_CREATE_TEXT_ITEM`: a permanent copy of the letter.
+    MailCreateTextItem {
+        mailbox: u64,
+        mail_id: u32,
+    },
+    /// `CMSG_ITEM_TEXT_QUERY`: a letter's body, asked once per `item_text_id`.
+    MailItemTextQuery {
+        text_id: u32,
+        mail_id: u32,
+    },
+    /// `MSG_QUERY_NEXT_MAIL_TIME` (empty): the reply seeds `HasNewMail()`.
+    QueryNextMailTime,
+    /// `CMSG_SEND_MAIL`.
+    SendMail {
+        mailbox: u64,
+        receiver: String,
+        subject: String,
+        body: String,
+        stationery: u32,
+        package: u32,
+        item_guid: u64,
+        money: u32,
+        cod: u32,
+    },
     /// `CMSG_PETITION_SHOWLIST` (`0x1BB`, client `0x5f0130`'s petitioner arm): the registrar's
     /// answer (`SMSG_PETITION_SHOWLIST`) is what opens `GuildRegistrarFrame`.
     PetitionShowList(u64),
@@ -2000,6 +2057,13 @@ pub(crate) enum Cmd {
     /// `CMSG_GUILD_QUERY` (`0x054`): our guild's record, which carries the designed tabard's five
     /// slots (`-1` each until one is saved).
     GuildQuery(u32),
+    /// `CMSG_CREATURE_QUERY` for a mail sender no live creature names.
+    CreatureTemplateQuery(u32),
+    /// `CMSG_GAMEOBJECT_QUERY` for a mail sender no live object names.
+    GoTemplateQuery {
+        entry: u32,
+        guid: u64,
+    },
     /// `CMSG_CHAR_CREATE` at the character park; the roster is re-asked on
     /// success (the server streams a fresh `SMSG_CHAR_ENUM` first).
     CharCreateReq(CharCreateReq),
@@ -4688,6 +4752,10 @@ fn worker(
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 crate::gossip_vm::clear_session();
+                // The mail init (`0x4acb10`) forgets the mailbox; the world-enter leg also
+                // re-queries the arrival countdown, which seeds `HasNewMail()` and the icon.
+                crate::mail::clear_session();
+                crate::mail::note_world_enter();
                 crate::guild::clear_session();
                 crate::battlefield_vm::clear_session();
                 crate::quest_log_vm::clear_session();
@@ -4743,6 +4811,7 @@ fn worker(
                                 sh.self_guid.store(0, Ordering::SeqCst);
                                 sh.mover_ready.store(0, Ordering::SeqCst);
                                 crate::gossip_vm::clear_session();
+                                crate::mail::clear_session();
                                 crate::guild::clear_session();
                                 crate::battlefield_vm::clear_session();
                                 crate::quest_log_vm::clear_session();
@@ -4784,6 +4853,7 @@ fn worker(
                                 sh.self_guid.store(0, Ordering::SeqCst);
                                 sh.mover_ready.store(0, Ordering::SeqCst);
                                 crate::gossip_vm::clear_session();
+                                crate::mail::clear_session();
                                 crate::guild::clear_session();
                                 crate::battlefield_vm::clear_session();
                                 crate::quest_log_vm::clear_session();
@@ -5868,6 +5938,88 @@ fn run_world(
                     }
                     sh.event(format!("vendor|repair|{vendor}|{item_guid}"));
                 }
+                // The mailbox's sends (`benilla-protocol/src/world/writer/mail.rs`): every one leads
+                // with the mailbox guid, which vmangos range-checks to 5 yd (`MailHandler.cpp:69`).
+                Ok(Cmd::MailList { mailbox }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_GET_MAIL_LIST,
+                        &benilla_protocol::messages::get_mail_list(mailbox),
+                    );
+                }
+                Ok(Cmd::MailTakeMoney { mailbox, mail_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_MAIL_TAKE_MONEY,
+                        &benilla_protocol::messages::mail_take_money(mailbox, mail_id),
+                    );
+                }
+                Ok(Cmd::MailTakeItem { mailbox, mail_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_MAIL_TAKE_ITEM,
+                        &benilla_protocol::messages::mail_take_item(mailbox, mail_id),
+                    );
+                }
+                Ok(Cmd::MailMarkRead { mailbox, mail_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_MAIL_MARK_AS_READ,
+                        &benilla_protocol::messages::mail_mark_as_read(mailbox, mail_id),
+                    );
+                }
+                Ok(Cmd::MailReturn { mailbox, mail_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_MAIL_RETURN_TO_SENDER,
+                        &benilla_protocol::messages::mail_return_to_sender(mailbox, mail_id),
+                    );
+                }
+                Ok(Cmd::MailDelete { mailbox, mail_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_MAIL_DELETE,
+                        &benilla_protocol::messages::mail_delete(mailbox, mail_id),
+                    );
+                }
+                Ok(Cmd::MailCreateTextItem { mailbox, mail_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_MAIL_CREATE_TEXT_ITEM,
+                        &benilla_protocol::messages::mail_create_text_item(mailbox, mail_id),
+                    );
+                }
+                Ok(Cmd::MailItemTextQuery { text_id, mail_id }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_ITEM_TEXT_QUERY,
+                        &benilla_protocol::messages::item_text_query(text_id, mail_id),
+                    );
+                }
+                Ok(Cmd::QueryNextMailTime) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::MSG_QUERY_NEXT_MAIL_TIME,
+                        &[],
+                    );
+                }
+                Ok(Cmd::SendMail {
+                    mailbox,
+                    receiver,
+                    subject,
+                    body,
+                    stationery,
+                    package,
+                    item_guid,
+                    money,
+                    cod,
+                }) => {
+                    let _ = session.send_body(
+                        benilla_protocol::messages::opcode::CMSG_SEND_MAIL,
+                        &benilla_protocol::messages::send_mail(
+                            mailbox,
+                            &receiver,
+                            &subject,
+                            &body,
+                            stationery,
+                            package,
+                            item_guid,
+                            money,
+                            cod,
+                        ),
+                    );
+                }
                 // The guild family (`benilla-app/src/ui_petition`, `ui_tabard.rs` ported): the
                 // builders own the bodies, so each arm is one `send_body`.
                 Ok(Cmd::PetitionShowList(npc)) => {
@@ -5941,6 +6093,12 @@ fn run_world(
                         benilla_protocol::messages::opcode::CMSG_GUILD_QUERY,
                         &benilla_protocol::messages::guild_query(guild_id),
                     );
+                }
+                Ok(Cmd::CreatureTemplateQuery(entry)) => {
+                    let _ = session.creature_query(entry, 0);
+                }
+                Ok(Cmd::GoTemplateQuery { entry, guid }) => {
+                    let _ = session.gameobject_query(entry, guid);
                 }
                 // The game menu's leaving. `Logout` is the ask, not the exit: the server
                 // owns the answer (`SMSG_LOGOUT_RESPONSE`, then `SMSG_LOGOUT_COMPLETE` when
@@ -7538,6 +7696,21 @@ fn handle_packet(packet: &ServerPacket, sh: &Shared) {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(*page_id, (text.clone(), *next_page_id));
         }
+        // The mailbox (`benilla-app/src/ui_mail/net.rs`'s handlers, ported): the inbox, a verb's
+        // verdict, a letter body, and the two packets behind `HasNewMail()`.
+        ServerPacket::MailList { mails } => crate::mail::on_list(mails.clone()),
+        ServerPacket::SendMailResult {
+            mail_id,
+            action,
+            error,
+            equip_error,
+            ..
+        } => crate::mail::on_result(*mail_id, *action, *error, *equip_error),
+        ServerPacket::ItemTextQueryResponse { text_id, text } => {
+            crate::mail::on_text(*text_id, text.clone());
+        }
+        ServerPacket::ReceivedMail { seconds } => crate::mail::on_received(*seconds),
+        ServerPacket::NextMailTime { seconds } => crate::mail::on_next_time(*seconds),
         // Creature templates: the target frame's name, rank (elite/boss) and
         // creature type come from here; 1.12 answers with `info = None` for an
         // unknown entry, cached as an empty row so it is not re-asked.
@@ -9477,7 +9650,11 @@ pub(crate) fn talk_walk_frame(own: [f32; 3], guid: u64) -> Option<[f32; 3]> {
         return None;
     }
     if row_d <= TALK_STOP {
-        let kind = service_arm(guid, unit.fields.unit_npc_flags());
+        let kind = if unit.kind == 5 {
+            go_click_arm(guid, &unit)
+        } else {
+            service_arm(guid, unit.fields.unit_npc_flags())
+        };
         walk_trace(format_args!("arrive row_d={row_d:.2} pose_d={pose_d:.2} kind={kind}"));
         return None;
     }
@@ -9486,6 +9663,42 @@ pub(crate) fn talk_walk_frame(own: [f32; 3], guid: u64) -> Option<[f32; 3]> {
         return None;
     }
     Some(at)
+}
+
+/// The GameObject leg of the click ladder (`OnUse 0x5f8660`), which the approach walk re-runs at its
+/// stop. A mailbox is the one use the client answers by itself: `0x5f6820` writes no packet, it
+/// opens the window, and `MAIL_SHOW`'s `CheckInbox` is what asks for the list.
+fn go_click_arm(guid: u64, unit: &UiUnitRec) -> u32 {
+    let sh = shared();
+    let template = unit.fields.object_entry().and_then(ui_go_template);
+    let type_id = template.as_ref().map_or(0, |t| t.type_id);
+    if type_id == GO_TYPE_MAILBOX {
+        // Out of the interact reach the reference walks up first (`CanAutoInteract 0x60f900`); the
+        // server's own 5 yd gate would otherwise leave the window open and empty.
+        if let Some(own) = ui_player() {
+            let d2 = crate::cursor::dist_sq(unit.pos, own.pos);
+            if d2.is_finite() && d2 > crate::cursor::go_interact_range_sq(type_id as i32) {
+                if start_talk_walk(guid, unit) {
+                    return 3;
+                }
+                latch_click_refusal(1);
+                return 3;
+            }
+        }
+        crate::mail::note_mailbox_use(guid);
+        return 5;
+    }
+    // A readable plaque opens its chain from the template's own `data[0]`, locally: this core never
+    // sends SMSG_GAMEOBJECT_PAGETEXT for `GAMEOBJECT_TYPE_TEXT`.
+    if type_id == GO_TYPE_TEXT && template.is_some_and(|t| t.page_id != 0) {
+        *sh.go_read.lock().unwrap_or_else(|e| e.into_inner()) = Some(guid);
+    }
+    let (cmd, kind) = crate::net::go_interact::action(sh, &unit.fields, guid);
+    if kind == 0 {
+        0
+    } else {
+        queued(cmd, kind)
+    }
 }
 
 
@@ -9518,22 +9731,7 @@ pub extern "C" fn bn_net_unit_click(button: u32, guid: u64) -> u32 {
     }
     // A GameObject is used and never selected (`OnUse 0x5f8660`).
     if unit.kind == 5 {
-        let sh = shared();
-        // A readable plaque opens its chain from the template's own `data[0]`, locally: this
-        // core never sends SMSG_GAMEOBJECT_PAGETEXT for `GAMEOBJECT_TYPE_TEXT`.
-        if let Some(entry) = unit.fields.object_entry() {
-            let readable = sh
-                .go_templates
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&entry)
-                .is_some_and(|t| t.type_id == GO_TYPE_TEXT && t.page_id != 0);
-            if readable {
-                *sh.go_read.lock().unwrap_or_else(|e| e.into_inner()) = Some(guid);
-            }
-        }
-        let (cmd, kind) = crate::net::go_interact::action(sh, &unit.fields, guid);
-        return if kind == 0 { 0 } else { queued(cmd, kind) };
+        return go_click_arm(guid, &unit);
     }
     // The click's entry selects first, whatever leg follows (`0x492820`).
     send_cmd(Cmd::Target(guid));
@@ -9832,6 +10030,29 @@ pub extern "C" fn bn_net_unit(index: u32, out: *mut BnNetUnit) -> u32 {
     let row = unit_row(guid, rec);
     unsafe { *out = row };
     1
+}
+
+/// Every tracked object's row, in `bn_net_unit` order, into `out[..cap]`. Returns the
+/// number written; a short write means the caller's buffer is smaller than the table.
+/// One lock and one guid sort per frame is the point: the host walks the whole table
+/// for its entity, nameplate, minimap and picking passes, and `bn_net_unit` sorted the
+/// key list again for every single row.
+#[no_mangle]
+pub extern "C" fn bn_net_unit_rows(out: *mut BnNetUnit, cap: u32) -> u32 {
+    let _src = crate::mem_count::in_tag(crate::mem_count::T_NET);
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let units = shared().units.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guids: Vec<u64> = units.keys().copied().collect();
+    guids.sort_unstable();
+    let n = guids.len().min(cap as usize);
+    let rows = unsafe { std::slice::from_raw_parts_mut(out, n) };
+    for (row, guid) in rows.iter_mut().zip(guids.iter().copied()) {
+        let rec = units.get(&guid).expect("guid from the same map");
+        *row = unit_row(guid, rec);
+    }
+    n as u32
 }
 
 /// The visible-item slots the three hands read from, in `WeaponAttackType` order

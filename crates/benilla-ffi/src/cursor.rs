@@ -192,7 +192,7 @@ const GO_TYPE_MEETINGSTONE: i32 = 23;
 
 /// `GAMEOBJECT_TYPE_ID`'s interact range, squared: the NPC-service reach standing in for the
 /// reference's per-type strategy constant (`usable 0x5f3130`), which is not transcribed.
-fn go_interact_range_sq(type_id: i32) -> f32 {
+pub(crate) fn go_interact_range_sq(type_id: i32) -> f32 {
     match type_id {
         GO_TYPE_FISHINGNODE => 100.0 * 100.0,
         GO_TYPE_CHAIR => 9.0,

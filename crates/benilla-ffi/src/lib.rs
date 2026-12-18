@@ -477,6 +477,8 @@ mod social;
 
 mod battlefield_vm;
 mod gossip_vm;
+/// The mailbox window (`MailFrame`): its session, rows and verbs, in the host lane.
+mod mail;
 /// The guild charter, its signers and the tabard/emblem vendor (`GuildBank`-side windows), in the host lane.
 mod guild;
 mod quest_log_vm;
@@ -2864,6 +2866,17 @@ pub extern "C" fn bn_liquid_frame_atlas(
         }
     }
     total as u32
+}
+
+/// 1 = the named map's WDT asks for big-alpha terrain. 1.12 has no big-alpha
+/// maps (every tile's layer weights are the 4-bit over-chain), so this is
+/// always 0; the export exists so the host's terrain material can query both
+/// lanes the same way.
+
+#[no_mangle]
+
+pub extern "C" fn bn_map_big_alpha(_world: *mut BnWorld, _map_ptr: *const c_char) -> u32 {
+    0
 }
 
 /// Per-chunk count of the loaded tile (0 when no tile).

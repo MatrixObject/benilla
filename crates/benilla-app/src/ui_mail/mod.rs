@@ -42,11 +42,6 @@ const CHECKED_COD_PAYMENT: u32 = 0x8;
 /// carries a package (`MailFrame.lua:108`).
 const STATIONERY_GM: u32 = 61;
 
-/// The letter-row icon: the stationery's item icon (`Stationery.dbc` 41 → item 9311, display
-/// 7798; 61 → item 18154, display 30658).
-const STATIONERY_ICON_NORMAL: &str = "Interface\\Icons\\INV_Misc_Note_01";
-const STATIONERY_ICON_GM: &str = "Interface\\Icons\\Mail_GMIcon";
-
 /// The `Stationery.dbc` catalog; without it every mail gets the default backdrop.
 #[derive(Resource)]
 pub(crate) struct Stationery(pub(crate) benilla_formats::StationeryCatalog);
@@ -54,6 +49,11 @@ pub(crate) struct Stationery(pub(crate) benilla_formats::StationeryCatalog);
 /// `Package.dbc`'s rows, in file order; without them `GetNumPackages()` answers 0.
 #[derive(Resource)]
 pub(crate) struct Packages(pub(crate) Vec<benilla_formats::PackageRow>);
+
+/// The `MailTemplate.dbc` catalog: a mail that names a template and carries no item text shows the
+/// template's body (`0x4af217`).
+#[derive(Resource)]
+pub(crate) struct MailTemplates(pub(crate) benilla_formats::MailTemplateCatalog);
 
 /// A package row as the engine answers it: the icon under `StringLookups.dbc` row 3's folder
 /// (`0x4ae4ab`, the `"%s%s"` of folder and `\`, then the basename appended).
@@ -315,6 +315,9 @@ fn resolve_row(
     items: &Items,
     icons: Option<&ItemDisplays>,
     stationery: Option<&Stationery>,
+    templates: Option<&MailTemplates>,
+    houses: Option<&crate::ui_auction::AuctionHouses>,
+    gos: Option<&crate::go_templates::GameObjectTemplates>,
     names: &NameCache,
     commands: &NetCommands,
     rolls: crate::items::RollCatalogs,
@@ -322,14 +325,19 @@ fn resolve_row(
     // The VM's GlobalStrings, for the auction subject: the strings are the install's, never ours.
     get_text: &dyn Fn(&str) -> Option<String>,
 ) -> MailInboxRow {
-    let is_gm = entry.stationery == STATIONERY_GM;
+    // A GM row is a player mail (`0x4aedb6`'s type-0 leg) on stationery 61: the reference makes it
+    // name `GM_EMAIL_NAME`, drops can-reply and sets the GM flag, and `MailFrame.lua:108` shows its
+    // stationery icon over a package.
+    let is_gm = entry.message_type == mail_message_type::NORMAL && entry.stationery == STATIONERY_GM;
     let returned = entry.checked & CHECKED_RETURNED != 0;
     // Reply only to an unreturned mail from a player (`MailFrame.lua:281` reads it).
-    let can_reply = entry.sender_guid.is_some() && !returned;
-    // An unreturned player mail still carrying money or an item returns rather than deletes; the
-    // reference's `InboxItemCanDelete` predicate is untraced.
-    let can_delete =
-        returned || entry.sender_guid.is_none() || (entry.item.is_none() && entry.money == 0);
+    let can_reply = entry.sender_guid.is_some() && !returned && !is_gm;
+    // `InboxItemCanDelete` applies `DeleteInboxItem`'s rule (`0x4afd57`-`0x4afd77`): the RETURNED or
+    // COD_PAYMENT flag, a message type other than 0, or nothing left to take.
+    let can_delete = returned
+        || entry.checked & CHECKED_COD_PAYMENT != 0
+        || entry.message_type != mail_message_type::NORMAL
+        || (entry.item.is_none() && entry.money == 0);
 
     let (item_id, item_roll, item_count, item_name, item_texture, item_quality) = match &entry.item
     {
@@ -353,18 +361,50 @@ fn resolve_row(
         None => (0, 0, 0, None, None, None),
     };
 
-    let sender = entry
-        .sender_guid
-        .and_then(|g| names.resolve_player(g, commands).map(str::to_string));
+    // The sender name by message type (`0x4aedb6`'s jump over types 0 to 4): the player leg asks the
+    // name cache `0xc0e228`, the auction leg reads AuctionHouse.dbc `0xc0dff8`, the creature and
+    // GameObject legs the creature/gameobject caches `0xc0e354`/`0xc0e318`. Type 1 has no sender, and
+    // neither does a type above 4.
+    let sender = match entry.message_type {
+        mail_message_type::NORMAL if is_gm => get_text("GM_EMAIL_NAME"),
+        mail_message_type::NORMAL => entry
+            .sender_guid
+            .and_then(|g| names.resolve_player(g, commands).map(str::to_string)),
+        mail_message_type::AUCTION => entry
+            .sender_id
+            .and_then(|id| houses.and_then(|h| h.0.get(id)))
+            .map(|h| h.name.clone()),
+        mail_message_type::CREATURE => entry
+            .sender_id
+            .and_then(|id| names.resolve_creature(id, 0, commands).map(str::to_string)),
+        mail_message_type::GAMEOBJECT => entry
+            .sender_id
+            .and_then(|id| gos.and_then(|g| g.name_by_entry(id, commands)).map(str::to_string)),
+        _ => None,
+    };
+
+    // The header's second icon is the stationery item's own icon, nil until its template is cached;
+    // the GM row's is that of `Stationery.dbc` 61's item.
+    let stationery_icon = stationery
+        .and_then(|s| s.0.rows().iter().find(|r| r.id == entry.stationery))
+        .and_then(|row| items.template(row.item, 0, commands))
+        .and_then(|t| crate::ui_items::item_icon(icons, t.display_info_id));
 
     let stationery_texture = stationery
         .map(|s| s.0.texture(entry.stationery).to_string())
         .unwrap_or_else(|| benilla_formats::StationeryCatalog::DEFAULT_TEXTURE.to_string());
 
-    // The raw body: the invoice parses it before any `$`-macro expansion.
+    // The raw body: the invoice parses it before any `$`-macro expansion. A mail that names a
+    // template and has no item text takes the template's body (`0x4af217`), which the reference
+    // expands without the text filter (`0x4af266` runs only on cached item text).
+    let template_text = templates
+        .filter(|_| entry.item_text_id == 0 && entry.mail_template_id != 0)
+        .and_then(|t| t.0.get(entry.mail_template_id))
+        .map(|t| &t.text);
     let raw_body = (entry.item_text_id != 0)
         .then(|| bodies.get(entry.item_text_id))
-        .flatten();
+        .flatten()
+        .or(template_text);
 
     // ── The auction house's mail (`0x4ace70`, `0x4af360`) ──
     // Every notice gets its displayed subject; only a won or sold one has an invoice, once its
@@ -404,14 +444,7 @@ fn resolve_row(
 
     MailInboxRow {
         package_icon: item_texture.clone(),
-        stationery_icon: Some(
-            if is_gm {
-                STATIONERY_ICON_GM
-            } else {
-                STATIONERY_ICON_NORMAL
-            }
-            .to_string(),
-        ),
+        stationery_icon,
         sender,
         subject,
         money: entry.money,
@@ -434,7 +467,7 @@ fn resolve_row(
         is_invoice: auction
             .is_some_and(|a| matches!(a.result, auction_mail::WON | auction_mail::SOLD)),
         invoice: auction_invoice,
-        has_body: entry.item_text_id != 0,
+        has_body: raw_body.is_some(),
         item_id,
         item_random_property_id: item_roll,
         item_name,
@@ -492,6 +525,9 @@ fn snapshot(
     items: &Items,
     icons: Option<&ItemDisplays>,
     stationery: Option<&Stationery>,
+    templates: Option<&MailTemplates>,
+    houses: Option<&crate::ui_auction::AuctionHouses>,
+    gos: Option<&crate::go_templates::GameObjectTemplates>,
     names: &NameCache,
     commands: &NetCommands,
     rolls: crate::items::RollCatalogs,
@@ -510,6 +546,9 @@ fn snapshot(
                     items,
                     icons,
                     stationery,
+                    templates,
+                    houses,
+                    gos,
                     names,
                     commands,
                     rolls,
@@ -529,6 +568,11 @@ struct MailFeedExtras<'w, 's> {
     sink: crate::ui_action::MessageSink<'w>,
     stationeries: Local<'s, crate::ui_script::VmMemo<Vec<StationeryView>>>,
     packages: Option<Res<'w, Packages>>,
+    templates: Option<Res<'w, MailTemplates>>,
+    /// The auction mail's sender is a house id, read from the AuctionHouse store (`0xc0dff8`).
+    houses: Option<Res<'w, crate::ui_auction::AuctionHouses>>,
+    /// A game object mail's sender is an entry, read from the gameobject cache (`0xc0e318`).
+    gos: Option<Res<'w, crate::go_templates::GameObjectTemplates>>,
     /// The package rows went to this VM.
     packages_pushed: Local<'s, crate::ui_script::VmMemo<bool>>,
     closes: CoreCloses<'w, 's>,
@@ -608,6 +652,9 @@ fn feed_mail(
         mut sink,
         stationeries: mut last_stationeries,
         packages,
+        templates,
+        houses,
+        gos,
         mut packages_pushed,
         mut closes,
         unit_names,
@@ -645,6 +692,9 @@ fn feed_mail(
             &items,
             icons.as_deref(),
             stationery.as_deref(),
+            templates.as_deref(),
+            houses.as_deref(),
+            gos.as_deref(),
             &names,
             &commands,
             rolls,
@@ -1212,6 +1262,9 @@ mod tests {
             &items,
             None,
             None,
+            None,
+            None,
+            None,
             &names,
             &commands,
             crate::items::RollCatalogs::NONE,
@@ -1231,6 +1284,9 @@ mod tests {
             &items,
             None,
             None,
+            None,
+            None,
+            None,
             &names,
             &commands,
             crate::items::RollCatalogs::NONE,
@@ -1246,6 +1302,9 @@ mod tests {
             &returned,
             &bodies,
             &items,
+            None,
+            None,
+            None,
             None,
             None,
             &names,
@@ -1265,6 +1324,9 @@ mod tests {
             &items,
             None,
             None,
+            None,
+            None,
+            None,
             &names,
             &commands,
             crate::items::RollCatalogs::NONE,
@@ -1272,6 +1334,133 @@ mod tests {
             &no_strings,
         );
         assert!(row.can_delete);
+    }
+
+    /// The sender switch (`0x4aedb6`) by message type, and that each non-player leg is driven by the
+    /// row's `sender_id`, never its guid.
+    #[test]
+    fn resolve_row_names_the_sender_by_type() {
+        let states = crate::world_state::WorldStates::default();
+        let items = Items::default();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let commands = NetCommands(tx);
+        let mut names = NameCache::default();
+        names.insert_player(0xA, "Playername".into(), None);
+        names.insert_creature(
+            69,
+            Some(crate::names::CreatureRecord {
+                name: "Stable Master Kitrik".into(),
+                subname: None,
+                creature_type: 7,
+                pet_family: 0,
+                rank: 0,
+                type_flags: 0,
+                civilian: true,
+                racial_leader: false,
+                display_id: 533,
+            }),
+        );
+        let mut gos = crate::go_templates::GameObjectTemplates::default();
+        gos.insert(1617, 0, "Ratchet Relay".into(), &[0; 24]);
+        let bodies = QueryCache::default();
+        // A GlobalStrings hit for the GM row's name.
+        let get_text = |key: &str| (key == "GM_EMAIL_NAME").then(|| "Guild Master".to_string());
+
+        let row_for = |e: &MailListEntry, gos: Option<&crate::go_templates::GameObjectTemplates>| {
+            resolve_row(
+                e,
+                &bodies,
+                &items,
+                None,
+                None,
+                None,
+                None,
+                gos,
+                &names,
+                &commands,
+                crate::items::RollCatalogs::NONE,
+                &no_macros(&states),
+                &get_text,
+            )
+        };
+
+        // Type 0: the cached player name.
+        let player = entry(1, Some(0xA), 0, 30.0);
+        assert_eq!(row_for(&player, None).sender.as_deref(), Some("Playername"));
+
+        // Type 0 on stationery 61: the sender becomes GM_EMAIL_NAME, and the row loses can-reply.
+        let gm = MailListEntry {
+            stationery: STATIONERY_GM,
+            ..entry(2, Some(0xA), 0, 30.0)
+        };
+        let gm_row = row_for(&gm, None);
+        assert_eq!(gm_row.sender.as_deref(), Some("Guild Master"));
+        assert!(!gm_row.can_reply, "a GM letter is not replyable");
+        assert!(gm_row.is_gm);
+
+        // Type 1 (`MAIL_ITEM`'s neighbour, the reference's nil leg): no sender bytes, no name.
+        let none = MailListEntry {
+            message_type: 1,
+            ..entry(3, None, 0, 30.0)
+        };
+        assert_eq!(row_for(&none, None).sender, None);
+
+        // Type 2: the house id keys AuctionHouse.dbc, so no catalog means no name.
+        let house = MailListEntry {
+            message_type: mail_message_type::AUCTION,
+            sender_id: Some(6),
+            ..entry(4, None, 0, 30.0)
+        };
+        assert_eq!(row_for(&house, None).sender, None);
+
+        // Type 3: the creature cache by entry, and an uncached entry asks rather than guesses.
+        let creature = MailListEntry {
+            message_type: mail_message_type::CREATURE,
+            sender_id: Some(69),
+            ..entry(5, None, 0, 30.0)
+        };
+        assert_eq!(
+            row_for(&creature, None).sender.as_deref(),
+            Some("Stable Master Kitrik")
+        );
+        let unknown = MailListEntry {
+            sender_id: Some(4242),
+            ..creature.clone()
+        };
+        assert_eq!(row_for(&unknown, None).sender, None);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ClientCommand::CreatureQuery { entry: 4242, guid: 0 })
+            ),
+            "the creature leg queries the entry"
+        );
+
+        // Type 4: the game object cache by entry, queried the same way with no spawn guid.
+        let object = MailListEntry {
+            message_type: mail_message_type::GAMEOBJECT,
+            sender_id: Some(1617),
+            ..entry(6, None, 0, 30.0)
+        };
+        assert_eq!(
+            row_for(&object, Some(&gos)).sender.as_deref(),
+            Some("Ratchet Relay")
+        );
+        let unqueried = MailListEntry {
+            sender_id: Some(1618),
+            ..object.clone()
+        };
+        assert_eq!(row_for(&unqueried, Some(&gos)).sender, None);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ClientCommand::GameObjectQuery {
+                    entry: 1618,
+                    guid: 0
+                })
+            ),
+            "the game object leg queries the entry"
+        );
     }
 
     #[test]
@@ -1300,6 +1489,9 @@ mod tests {
             &e,
             &bodies,
             &items,
+            None,
+            None,
+            None,
             None,
             None,
             &names,
