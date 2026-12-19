@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use benilla_adt::McnkChunk;
-use benilla_formats::sound_kit_flags::LOOPING;
+use benilla_formats::sound_kit_flags::{LOOPING, NO_DUPLICATES};
 use benilla_formats::{
     load_area_sound_catalog, load_sound_kit_catalog, AreaSoundCatalog, Chain, NpcGreeting,
     SoundKitCatalog, ZoneIntroEntry, ZoneMusicEntry, CHUNK_SIZE, TILE_SIZE,
@@ -53,6 +53,11 @@ const REQUEST_CAP: usize = 256;
 const TILE_CAP: usize = 96;
 /// The decoded one-shots kept by path.
 const SFX_CACHE_CAP: usize = 128;
+/// How many copies of one kit may sound at once, for kits without the `NO_DUPLICATES` flag:
+/// benilla-app's one-shot cap (`sound/kit.rs`). Without it a UI verb the stock FrameXML calls
+/// every tick (QuestFrame's `WriteQuest` quill at 60 Hz) stacks dozens of overlapping copies
+/// and reads as noise, where the reference app lets at most this many sound.
+const SAME_KIT_MAX: usize = 2;
 /// The vocal channels published for the greeting's latch.
 const VOCAL_CAP: usize = 64;
 
@@ -515,6 +520,8 @@ struct Engine {
     pick_rng: u32,
     silence_rng: u32,
     sfx_cache: HashMap<String, StaticSoundData>,
+    /// Live one-shot copies per kit: the expiry (`now + duration`) of each copy started.
+    one_shot_ends: HashMap<u32, Vec<f64>>,
     /// `[0xc4d908]` and `[0xc4d970]`: the NPC the select greeting tracks and its cycle counter.
     greet_tracked: u64,
     greet_seq: usize,
@@ -561,6 +568,7 @@ impl Engine {
             pick_rng: 0x9e37_79b9,
             silence_rng: 0x1234_5677,
             sfx_cache: HashMap::new(),
+            one_shot_ends: HashMap::new(),
             greet_tracked: 0,
             greet_seq: 0,
             shared,
@@ -675,8 +683,8 @@ impl Engine {
 
     fn request(&mut self, r: Request, now: f64) {
         match r {
-            Request::SoundKit(name) => self.play_kit(&name),
-            Request::KitSound { kit, amp } => self.play_kit_sound(kit, amp),
+            Request::SoundKit(name) => self.play_kit(&name, now),
+            Request::KitSound { kit, amp } => self.play_kit_sound(kit, amp, now),
             Request::SoundFile(path) => self.play_file(&path),
             Request::PlayMusic(path) => self.set_lua_music(Some(&path), now),
             Request::StopMusic => self.set_lua_music(None, now),
@@ -1018,22 +1026,48 @@ impl Engine {
         }
     }
 
+    /// The one-shot gates benilla-app's kit lane applies (`sound/kit.rs`): a `NO_DUPLICATES`
+    /// kit is refused while one copy is still live, and any other kit stops at `SAME_KIT_MAX`
+    /// live copies. Expired copies are pruned on every ask.
+    fn one_shot_allows(&mut self, kit_id: u32, flags: u32, now: f64) -> bool {
+        let ends = self.one_shot_ends.entry(kit_id).or_default();
+        ends.retain(|end| *end > now);
+        if flags & NO_DUPLICATES != 0 {
+            ends.is_empty()
+        } else {
+            ends.len() < SAME_KIT_MAX
+        }
+    }
+
+    /// Record a started one-shot so the next ask sees it live until `now + duration`.
+    fn one_shot_started(&mut self, kit_id: u32, duration: f64, now: f64) {
+        self.one_shot_ends
+            .entry(kit_id)
+            .or_default()
+            .push(now + duration);
+    }
+
     /// A UI one-shot by `SoundEntries` name: the kit's weighted variation at the SFX gain.
-    fn play_kit(&mut self, name: &str) {
+    fn play_kit(&mut self, name: &str, now: f64) {
         let Some(kit_id) = self.kits.by_name(name).map(|k| k.id) else {
             return;
         };
+        let flags = self.kits.get(kit_id).map_or(0, |k| k.flags);
+        let looping = flags & LOOPING != 0;
+        // A looping kit is not a one-shot; the gates only hold finite plays.
+        if !looping && !self.one_shot_allows(kit_id, flags, now) {
+            return;
+        }
         let Some((path, kit_vol)) = self.pick_stream(kit_id) else {
             return;
         };
-        let looping = self
-            .kits
-            .get(kit_id)
-            .is_some_and(|k| k.flags & LOOPING != 0);
         let amp = self.vol.amp(Channel::Sfx) * kit_vol;
         match self.sfx_data(&path, amp, looping) {
             Ok(data) => {
-                let _ = self.manager.play(data);
+                let duration = data.duration().as_secs_f64();
+                if self.manager.play(data).is_ok() && !looping {
+                    self.one_shot_started(kit_id, duration, now);
+                }
             }
             Err(e) => {
                 self.unplayable(&path, e);
@@ -1042,7 +1076,11 @@ impl Engine {
     }
 
     /// A one-shot by `SoundEntries` id at the SFX gain, `scale` carrying the distance falloff.
-    fn play_kit_sound(&mut self, kit_id: u32, scale: f32) {
+    fn play_kit_sound(&mut self, kit_id: u32, scale: f32, now: f64) {
+        let flags = self.kits.get(kit_id).map_or(0, |k| k.flags);
+        if !self.one_shot_allows(kit_id, flags, now) {
+            return;
+        }
         let Some((path, kit_vol)) = self.pick_stream(kit_id) else {
             return;
         };
@@ -1054,7 +1092,10 @@ impl Engine {
         probe_line(format!("kit {kit_id} amp {scale:.2} -> {path}"));
         match self.sfx_data(&path, amp, looping) {
             Ok(data) => {
-                let _ = self.manager.play(data);
+                let duration = data.duration().as_secs_f64();
+                if self.manager.play(data).is_ok() {
+                    self.one_shot_started(kit_id, duration, now);
+                }
             }
             Err(e) => {
                 self.unplayable(&path, e);
