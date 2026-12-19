@@ -1630,22 +1630,6 @@ fn add_chat_line(script: &UiScript, kind: &str, text: &str) {
     }
 }
 
-/// Temporary chat trace: stderr does not reach the host log, so append to Saved\\bnchat.log.
-fn chat_debug(line: &str) {
-    use std::io::Write;
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f32())
-        .unwrap_or(0.0);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(r"D:\Unreal Projects\nezha\Saved\bnchat.log")
-    {
-        let _ = writeln!(f, "{at:.3} {line}");
-    }
-}
-
 /// The open readable's page chain: the object being read, the pages walked (oldest first) and
 /// which page the window was last told, so a turn re-fires `ITEM_TEXT_READY`.
 #[derive(Clone)]
@@ -4088,8 +4072,6 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
     // `ChatFrame_OnEvent` composes and prints them.
     crate::chat_vm::flush_text_emotes();
     for (event, args) in net::take_chat_events() {
-        // Temporary: proves the event reached the VM (the frame may still drop it).
-        chat_debug(&format!("fire {event} args={}", args.len()));
         let before = chat_lines(script);
         let text = match args.first() {
             Some(ScriptValue::Str(s)) => s.clone(),
@@ -4098,19 +4080,10 @@ pub(crate) fn sync(script: &mut UiScript, dt: f32) -> bool {
         let kind = event.strip_prefix("CHAT_MSG_").unwrap_or("").to_string();
         script.fire_event(&event, args);
         let after = chat_lines(script);
-        // Temporary: the ring's last line tells the host-render diagnosis apart from a VM-side
-        // compose. `message_line_rows` is the same call the host paints from.
-        let last = script
-            .message_line_rows("ChatFrame1")
-            .last()
-            .map(|r| r.text.clone())
-            .unwrap_or_default();
-        chat_debug(&format!("after {event}: {before}->{after} last={last:?}"));
         // The stock handler drops a line whose group the frame never registered (or one whose
         // handler raised); print it through the same `AddMessage` the handler would call, so the
         // wire line is never silently lost.
         if after <= before && !text.is_empty() && !kind.is_empty() {
-            chat_debug(&format!("fallback add {kind}: {text}"));
             add_chat_line(script, &kind, &text);
         }
     }

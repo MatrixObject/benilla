@@ -11001,8 +11001,6 @@ thread_local! {
     /// The screen size the host last published through `bn_ui_set_screen_size`, kept across
     /// sessions so a VM seated after it answers `GetScreenWidth` from the host's root.
     static BN_UI_SCREEN: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
-    /// Temporary: the UI moves fed since the last button edge, to count what lands between them.
-    static BN_UI_MOVES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Seat the host's screen size into a fresh VM before its files load. The app takes the same seat
@@ -14290,17 +14288,6 @@ pub extern "C" fn bn_ui_mouse_move(x: f32, y: f32) -> u32 {
                     // hit is the world's: the cursor's world arm runs only while no player-UI frame
                     // holds the hover.
                     let hit = script.mouse_move(x, y);
-                    // Temporary: every move counted since the last button edge, plus the ones whose
-                    // point actually changed, to see what a real hand streams between press/release.
-                    BN_UI_MOVES.with(|m| m.set(m.get() + 1));
-                    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-                    let packed = ((x.to_bits() as i64) << 32) | (y.to_bits() as i64 & 0xffff_ffff);
-                    if LAST.swap(packed, std::sync::atomic::Ordering::Relaxed) != packed {
-                        let over = script.hit_test_name(x, y).unwrap_or_else(|| "-".to_owned());
-                        crate::net::walk_trace(format_args!(
-                            "ui-move x={x:.1} y={y:.1} hit={over}"
-                        ));
-                    }
                     let over_ui = hit.is_some_and(|id| !script.is_world_frame(id));
                     cursor::set_inputs(|i| i.over_ui = over_ui);
                     1u32
@@ -14358,18 +14345,7 @@ pub extern "C" fn bn_ui_mouse_button(
             let Some(script) = slot.as_mut() else {
                 return 0u32;
             };
-            // Temporary: what the VM's own hit map says is under this edge, before and after.
-            let hit_before = script.hit_test_name(x, y).unwrap_or_else(|| "-".to_owned());
             let taken = u32::from(script.mouse_button(x, y, name, down != 0));
-            crate::net::walk_trace(format_args!(
-                "ui-edge {} {} x={x:.1} y={y:.1} frame={} taken={} hit_after={} moves={}",
-                if down != 0 { "down" } else { "up" },
-                name,
-                hit_before,
-                taken,
-                script.hit_test_name(x, y).unwrap_or_else(|| "-".to_owned()),
-                BN_UI_MOVES.with(|m| m.replace(0)),
-            ));
             // The world's own channel: a press a frame captured starts no look session
             // (`player/camera.rs`'s `WorldMouse`), so the drag turns nothing. The release
             // answers with the click that channel settled.
