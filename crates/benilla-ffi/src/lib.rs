@@ -3060,6 +3060,17 @@ pub extern "C" fn bn_terrain_chunk_alpha(
         if let Some(alpha) = c.alpha.as_ref() {
             std::ptr::copy_nonoverlapping(alpha.as_ptr(), out, n.min(alpha.len()));
         }
+        // The combined alpha map keeps its own A = 255 for every texel, so the
+        // A channel has to be cleared before the MCSH overlay: a chunk with no
+        // MCSH (`shadow == None`) is lit (A = 0), and leaving the copied 255
+        // here turned every MCSH-less chunk into a fully shadowed block - the
+        // chunk-aligned dark squares (same fix as benilla-wotlk).
+        let m = n / 4;
+        for k in 0..m {
+            unsafe {
+                *out.add(k * 4 + 3) = 0;
+            }
+        }
         // A = MCSH shade (the byte form `adt_to_tile_mesh` already made:
         // 255 inside a shadow bit, 0 outside). Absent map leaves A = 0 = lit.
         if let Some(sh) = c.shadow.as_ref() {
